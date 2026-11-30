@@ -1984,6 +1984,22 @@ def send_submission_notification(candidate_email: str, candidate_name: str, admi
 
 
 # â”€â”€ Task 8: Dashboard Stats Endpoint â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+async def invalidate_dashboard_stats_cache(current_admin: dict, admin_id: Optional[str] = None) -> None:
+    """Clear cached dashboard stats for the given admin/company scope after status sync mutations."""
+    from app.db.redis_manager import manager
+    cache_keys = {
+        f"dashboard_stats:{current_admin.get('company_id')}:{current_admin.get('admin_id')}:{admin_id or 'none'}",
+        f"dashboard_stats:{current_admin.get('company_id')}:{current_admin.get('admin_id')}:none",
+    }
+    for key in cache_keys:
+        _LOCAL_DASHBOARD_CACHE.pop(key, None)
+        if manager.redis:
+            try:
+                await manager.redis.delete(key)
+            except Exception:
+                pass
+
+
 @router.get("/admin/dashboard-stats")
 @router.get("/api/admin/dashboard-stats")
 async def get_dashboard_stats(admin_id: Optional[str] = None, current_admin: dict = Depends(get_current_admin_details)):
@@ -2050,15 +2066,32 @@ async def get_dashboard_stats(admin_id: Optional[str] = None, current_admin: dic
             **query,
             "is_deactivated": {"$ne": True},
         }
+        heartbeat_cutoff = now - timedelta(seconds=300)
         dashboard_pipeline = [
             {"$match": active_query},
+            {"$set": {
+                "_parsed_expires_at": {
+                    "$convert": {"input": "$expires_at", "to": "date", "onError": None, "onNull": None}
+                },
+                "_parsed_heartbeat_at": {
+                    "$convert": {"input": "$last_heartbeat_at", "to": "date", "onError": None, "onNull": None}
+                },
+            }},
             {"$set": {
                 "effective_status": {
                     "$cond": [
                         {"$and": [
                             {"$eq": ["$status", "pending"]},
-                            {"$ne": [{"$ifNull": ["$expires_at", None]}, None]},
-                            {"$lt": ["$expires_at", now.isoformat()]},
+                            {"$or": [
+                                {"$and": [
+                                    {"$ne": ["$_parsed_expires_at", None]},
+                                    {"$lt": ["$_parsed_expires_at", now]},
+                                ]},
+                                {"$and": [
+                                    {"$ne": ["$_parsed_heartbeat_at", None]},
+                                    {"$lt": ["$_parsed_heartbeat_at", heartbeat_cutoff]},
+                                ]},
+                            ]},
                         ]},
                         "expired",
                         "$status",
@@ -2069,6 +2102,7 @@ async def get_dashboard_stats(admin_id: Optional[str] = None, current_admin: dic
                 "summary": [{"$group": {
                     "_id": None,
                     "total": {"$sum": 1},
+                    "pending": {"$sum": {"$cond": [{"$eq": ["$effective_status", "pending"]}, 1, 0]}},
                     "completed": {"$sum": {"$cond": [{"$eq": ["$effective_status", "completed"]}, 1, 0]}},
                     "started": {"$sum": {"$cond": [{"$eq": ["$effective_status", "started"]}, 1, 0]}},
                     "expired": {"$sum": {"$cond": [{"$eq": ["$effective_status", "expired"]}, 1, 0]}},
@@ -2109,7 +2143,7 @@ async def get_dashboard_stats(admin_id: Optional[str] = None, current_admin: dic
         completed = summary.get("completed", 0)
         started = summary.get("started", 0)
         expired = summary.get("expired", 0)
-        pending = max(0, total - completed - started - expired)
+        pending = summary.get("pending", 0)
         selected = summary.get("selected", 0)
         rejected = summary.get("rejected", 0)
         total_score = summary.get("total_score", 0)

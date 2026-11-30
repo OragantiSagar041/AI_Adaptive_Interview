@@ -106,7 +106,10 @@ export default function NewSuperDashboardPage() {
         {/* Total Interviews */}
         <Card
           className="bg-card border border-border shadow-sm flex flex-col justify-center h-28 cursor-pointer transition-all hover:-translate-y-0.5 hover:shadow-md hover:border-indigo-500/50"
-          onClick={() => navigate('/superadmin/dashboard')}
+          onClick={() => {
+            dispatch(setStatusFilter('all'));
+            navigate('/superadmin/interviews');
+          }}
         >
           <CardContent className="p-4 flex items-center justify-between">
             <div className="flex flex-col">
@@ -147,7 +150,10 @@ export default function NewSuperDashboardPage() {
         {/* Pending */}
         <Card
           className="bg-card border border-border shadow-sm flex flex-col justify-center h-28 cursor-pointer transition-all hover:-translate-y-0.5 hover:shadow-md hover:border-amber-500/50"
-          onClick={() => navigate('/superadmin/dashboard')}
+          onClick={() => {
+            dispatch(setStatusFilter('pending'));
+            navigate('/superadmin/interviews');
+          }}
         >
           <CardContent className="p-4 flex items-center justify-between">
             <div className="flex flex-col">

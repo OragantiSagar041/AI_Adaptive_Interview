@@ -1,7 +1,9 @@
 import React, { useEffect, useState, useMemo, useCallback } from "react";
+import axios from "axios";
 import { useSelector, useDispatch } from "react-redux";
 import { useNavigate, useOutletContext } from "react-router-dom";
 import { loadDashboardData } from "../../store/slices/dashboardSlice";
+import { setStatusFilter as setGlobalStatusFilter } from "../../store/slices/candidatesSlice";
 import {
   Table,
   TableBody,
@@ -121,8 +123,10 @@ export default function OverviewDashboardPage(props = {}) {
 
   const [localLiveSession, setLocalLiveSession] = useState(null);
   const [localLiveOpen, setLocalLiveOpen] = useState(false);
+  const { role: authRole, API_BASE_URL, token } = useSelector((state) => state.auth);
 
   const handleOpenRecordsModal = useCallback(async (filterType, title) => {
+    if (!filterType) return;
     setListModalFilterType(filterType);
     setListModalTitle(title);
     setListModalOpen(true);
@@ -130,35 +134,29 @@ export default function OverviewDashboardPage(props = {}) {
     setListModalCandidates([]);
 
     try {
-      const result = await dispatch(loadDashboardData()).unwrap();
-      const allCandidates = result.candidates || [];
-
-      let filtered = [];
-      if (filterType === "pending") {
-        filtered = allCandidates.filter(c => (c.status || "").toLowerCase() === "pending");
-      } else if (filterType === "live") {
-        filtered = allCandidates.filter(c => (c.status || "").toLowerCase() === "started" || c.online);
-      } else if (filterType === "alerts") {
-        filtered = allCandidates.filter(c => parseInt(c.proctoring_alerts || 0) > 0);
-      } else if (filterType === "rejected") {
-        filtered = allCandidates.filter(c => (c.decision || "").toLowerCase() === "rejected");
-      } else if (filterType === "high_scores") {
-        filtered = allCandidates.filter(c => parseFloat(c.score || c.avg_score || 0) >= 80);
+      const authToken = token || localStorage.getItem("token");
+      const res = await axios.get(`${API_BASE_URL}/api/admin/dashboard-records`, {
+        params: { filter_type: filterType },
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          "X-Role": authRole,
+        },
+      });
+      setListModalCandidates(res.data?.records || []);
+      if (res.data?.status_updated) {
+        dispatch(loadDashboardData());
       }
-      setListModalCandidates(filtered);
     } catch (err) {
       console.error("Failed to fetch records:", err);
     } finally {
       setLoadingModalRecords(false);
     }
-  }, [dispatch]);
+  }, [API_BASE_URL, authRole, dispatch, token]);
 
   const handleViewCandidateFromModal = useCallback((candidate) => {
     setSelectedCandidate(candidate);
     setListModalOpen(false);
   }, []);
-
-  const { role: authRole, API_BASE_URL, token } = useSelector((state) => state.auth);
   const dbStats = useSelector((state) => state.dashboard.dbStats);
   const candidates = useSelector((state) => state.candidates.candidates);
   const ongoingLiveCount = useSelector((state) => state.dashboard.ongoingLiveCount);
@@ -362,6 +360,9 @@ export default function OverviewDashboardPage(props = {}) {
                 key={k.label}
                 onClick={() => {
                   if (k.navPath) {
+                    if (k.navPath === "/admin/interviews" && k.filterType) {
+                      dispatch(setGlobalStatusFilter(k.filterType));
+                    }
                     navigate(k.navPath);
                   } else if (k.filterType) {
                     handleOpenRecordsModal(k.filterType, k.label);

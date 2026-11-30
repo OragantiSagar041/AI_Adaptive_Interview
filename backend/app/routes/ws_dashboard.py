@@ -87,7 +87,7 @@ from app.core.routes_core import (
     RazorpayOrderRequest, MAIN_LOOP,
 )
 
-from app.routes.admin_dashboard import get_dashboard_stats
+from app.routes.admin_dashboard import get_dashboard_stats, invalidate_dashboard_stats_cache
 from app.routes.session_complete import _load_live_snapshots
 
 load_dotenv()
@@ -98,6 +98,129 @@ router = APIRouter()
 
 _LOCAL_DASH_AGG_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
 _LOCAL_DASH_AGG_CACHE_TTL = 5.0
+
+DASHBOARD_CANDIDATE_PROJECTION = {
+    "link_id": 1,
+    "candidate_name": 1,
+    "candidate_email": 1,
+    "candidate_phone": 1,
+    "interview_title": 1,
+    "job_title": 1,
+    "score": 1,
+    "avg_score": 1,
+    "round1_score": 1,
+    "round2_score": 1,
+    "status": 1,
+    "decision": 1,
+    "created_at": 1,
+    "expires_at": 1,
+    "started_at": 1,
+    "completed_at": 1,
+    "last_heartbeat_at": 1,
+    "interview_duration": 1,
+    "is_deactivated": 1,
+    "company_id": 1,
+    "created_by": 1,
+    "talent_pool_status": 1,
+    "rejection_reason": 1,
+    "decision_at": 1,
+    "rejected_at": 1,
+    "decision_by_name": 1,
+    "rejected_by": 1,
+    "last_action_by_name": 1,
+    "admin_name": 1,
+    "recording_path": 1,
+    "screen_recording_path": 1,
+    "interview_id": 1,
+    "record_video": 1,
+    "interview_type": 1,
+    "interview_format": 1,
+    "interview_mode": 1,
+    "overall_recommendation": 1,
+}
+
+
+def _build_dashboard_session_filter(current_admin: dict, admin_id: Optional[str] = None) -> Dict[str, Any]:
+    """Build MongoDB session filter matching get_dashboard_stats role/company isolation."""
+    query_filter: Dict[str, Any] = {"is_deactivated": {"$ne": True}}
+    role = current_admin.get("role")
+    if role != "master":
+        query_filter["company_id"] = current_admin.get("company_id")
+    if role in ["admin", "recruiter", "subadmin"]:
+        query_filter["created_by"] = current_admin["admin_id"]
+    elif role in ["super_admin", "superadmin"] and not admin_id:
+        query_filter["created_by"] = {"$in": _get_authorized_creator_ids(current_admin)}
+    elif admin_id:
+        if role in ["super_admin", "superadmin"]:
+            allowed_ids = _get_authorized_creator_ids(current_admin)
+            if admin_id not in allowed_ids:
+                raise HTTPException(status_code=403, detail="Not authorized to view this admin's data")
+        query_filter["created_by"] = admin_id
+    return query_filter
+
+
+def _build_admin_prefix_map(admins_in_company: List[Dict[str, Any]]) -> tuple[Dict[str, Dict[str, Any]], str]:
+    admin_map = {str(a["_id"]): a for a in admins_in_company}
+    super_admin = next((a for a in admins_in_company if a.get("role") == "super_admin"), None)
+    sa_prefix = (super_admin.get("name") or super_admin.get("username") or "SA")[:2].upper() if super_admin else "SA"
+    return admin_map, sa_prefix
+
+
+def _format_dashboard_candidate(
+    c: Dict[str, Any],
+    admin_map: Dict[str, Dict[str, Any]],
+    sa_prefix: str,
+    email_counts: Optional[Dict[str, int]],
+    now: datetime,
+    sync_status: bool = True,
+) -> tuple[Dict[str, Any], bool]:
+    email = c.get("candidate_email") or c.get("email")
+    clean_em = email.strip().lower() if email else ""
+    original_status = c.get("status")
+    if sync_status:
+        c["status"] = sync_session_status(c, now)
+    status_changed = bool(sync_status and c.get("status") != original_status)
+
+    if email_counts is not None:
+        c["interview_count"] = email_counts.get(clean_em, 1) if clean_em else 1
+        c["interviews_count"] = c["interview_count"]
+
+    db_avg = c.get("avg_score")
+    db_score = c.get("score")
+    if db_avg is not None and db_score != db_avg:
+        c["score"] = db_avg
+        try:
+            raw_id = c.get("_id")
+            if raw_id and not isinstance(raw_id, str):
+                interview_sessions_collection.update_one({"_id": raw_id}, {"$set": {"score": db_avg}})
+        except Exception:
+            pass
+    elif db_score is not None and db_avg is None:
+        c["avg_score"] = db_score
+
+    creator_id = c.get("created_by")
+    creator = admin_map.get(str(creator_id)) if creator_id else None
+    su_prefix = (creator.get("name") or creator.get("username") or "AD")[:2].upper() if creator else sa_prefix
+    c_name = c.get("candidate_name") or "CA"
+    ca_prefix = c_name[:2].upper()
+    base_id = str(c["_id"])
+    c["candidate_id"] = f"{sa_prefix}{su_prefix}{ca_prefix}{base_id[-4:] if len(base_id) >= 4 else base_id}"
+    c["id"] = base_id
+    c["_id"] = base_id
+    return c, status_changed
+
+
+async def _invalidate_dash_agg_cache(current_admin: dict, admin_id: Optional[str] = None) -> None:
+    from app.db.redis_manager import manager
+    for summ in (True, False):
+        for adm in (admin_id or "none", "none"):
+            key = f"dash_agg:{current_admin.get('company_id')}:{current_admin.get('admin_id')}:{adm}:{summ}"
+            _LOCAL_DASH_AGG_CACHE.pop(key, None)
+            if manager.redis:
+                try:
+                    await manager.redis.delete(key)
+                except Exception:
+                    pass
 
 
 @router.websocket("/api/ws/dashboard")
@@ -210,72 +333,29 @@ async def get_dashboard_aggregated_data(
                 return cached[1]
 
         # Define queries and parallelize independent database operations
-        c_query_filter = {
-            "is_deactivated": {"$ne": True}
-        }
-        if current_admin.get("role") != "master":
-            c_query_filter["company_id"] = current_admin.get("company_id")
-        if current_admin.get("role") in ["admin", "recruiter", "subadmin"]:
-            c_query_filter["created_by"] = current_admin["admin_id"]
-        elif admin_id:
-            c_query_filter["created_by"] = admin_id
-            
-        candidate_projection = {
-            "link_id": 1,
-            "candidate_name": 1,
-            "candidate_email": 1,
-            "candidate_phone": 1,
-            "interview_title": 1,
-            "score": 1,
-            "avg_score": 1,
-            "round1_score": 1,
-            "round2_score": 1,
-            "status": 1,
-            "decision": 1,
-            "created_at": 1,
-            "expires_at": 1,
-            "started_at": 1,
-            "interview_duration": 1,
-            "is_deactivated": 1,
-            "company_id": 1,
-            "created_by": 1,
-            "talent_pool_status": 1,
-            "rejection_reason": 1,
-            "decision_at": 1,
-            "rejected_at": 1,
-            "decision_by_name": 1,
-            "rejected_by": 1,
-            "last_action_by_name": 1,
-            "admin_name": 1,
-            "recording_path": 1,
-            "screen_recording_path": 1,
-            "interview_id": 1,
-            "record_video": 1,
-            "interview_type": 1,
-            "interview_format": 1,
-            "interview_mode": 1,
-            "overall_recommendation": 1,
-        }
+        c_query_filter = await asyncio.to_thread(_build_dashboard_session_filter, current_admin, admin_id)
         
         def _load_dashboard_candidates():
-            cursor = interview_sessions_collection.find(c_query_filter, candidate_projection).sort("created_at", -1)
+            cursor = interview_sessions_collection.find(c_query_filter, DASHBOARD_CANDIDATE_PROJECTION).sort("created_at", -1)
             if summary_only:
                 cursor = cursor.limit(8)
             else:
-                cursor = cursor.limit(1000) # Prevent MongoDB NetworkTimeout by setting a generous upper bound
+                cursor = cursor.batch_size(500)
             return list(cursor)
-
-        jobs_query = {}
-        if current_admin.get("role") != "master":
-            jobs_query["company_id"] = current_admin.get("company_id")
-        if current_admin.get("role") in ["admin", "recruiter", "subadmin"]:
-            jobs_query["admin_id"] = current_admin["admin_id"]
-        elif current_admin.get("role") in ["super_admin", "superadmin"]:
-            jobs_query["admin_id"] = {"$in": _get_authorized_creator_ids(current_admin)}
 
         def _load_jobs():
             if summary_only:
                 return []
+            jobs_query = {}
+            role = current_admin.get("role")
+            if role != "master":
+                jobs_query["company_id"] = current_admin.get("company_id")
+            if role in ["admin", "recruiter", "subadmin"]:
+                jobs_query["admin_id"] = current_admin["admin_id"]
+            elif admin_id:
+                jobs_query["admin_id"] = admin_id
+            elif role in ["super_admin", "superadmin"]:
+                jobs_query["admin_id"] = {"$in": _get_authorized_creator_ids(current_admin)}
             return list(jobs_collection.find(jobs_query, {"job_id": 1}))
 
         def _load_admins():
@@ -298,15 +378,13 @@ async def get_dashboard_aggregated_data(
         if job_ids and not summary_only:
             try:
                 apps = await asyncio.to_thread(lambda: list(job_applications_collection.find(
-                    {"job_id": {"$in": job_ids}},
-                    {"_id": 1, "job_id": 1, "name": 1, "email": 1, "score": 1, "phone": 1, "status": 1, "created_at": 1}
+                    {"job_id": {"$in": job_ids}, "interest": {"$regex": "interested", "$options": "i"}},
+                    {"_id": 1, "job_id": 1, "name": 1, "email": 1, "score": 1, "phone": 1, "status": 1, "decision": 1, "talent_pool_status": 1, "job_title": 1, "applied_at": 1, "updated_at": 1, "created_at": 1}
                 )))
             except Exception as e:
                 logger.warning(f"Error fetching AI Calling candidates: {e}")
             
-        admin_map = {str(a["_id"]): a for a in admins_in_company}
-        super_admin = next((a for a in admins_in_company if a.get("role") == "super_admin"), None)
-        sa_prefix = (super_admin.get("name") or super_admin.get("username") or "SA")[:2].upper() if super_admin else "SA"
+        admin_map, sa_prefix = _build_admin_prefix_map(admins_in_company)
         
         # Precompute session counts by candidate email
         email_counts = defaultdict(int)
@@ -324,19 +402,23 @@ async def get_dashboard_aggregated_data(
         from app.ai.score_rounds import compute_session_composite_score
         import json
 
+        initial_statuses = {str(c.get("_id")): c.get("status") for c in candidates_cursor}
         all_completed_candidates = []
         needed_interview_ids = set()
 
-        for c in candidates_cursor:
-            if c.get("interview_mode") == "recruiter_led" or str(c.get("interview_format") or "").lower() in ("recruiter-led", "recruiter_led"):
-                continue
-            computed_status = sync_session_status(c, now)
-            if (computed_status in ("completed", "qualified") or c.get("started_at")) and (c.get("score") is None or c.get("avg_score") is None):
-                all_completed_candidates.append(c)
-                if c.get("interview_id"):
-                    needed_interview_ids.add(c["interview_id"])
-                if c.get("link_id"):
-                    needed_interview_ids.add(c["link_id"])
+        def _collect_completed_needing_scores():
+            for c in candidates_cursor:
+                computed_status = sync_session_status(c, now)
+                if c.get("interview_mode") == "recruiter_led" or str(c.get("interview_format") or "").lower() in ("recruiter-led", "recruiter_led"):
+                    continue
+                if (computed_status in ("completed", "qualified") or c.get("started_at")) and (c.get("score") is None or c.get("avg_score") is None):
+                    all_completed_candidates.append(c)
+                    if c.get("interview_id"):
+                        needed_interview_ids.add(c["interview_id"])
+                    if c.get("link_id"):
+                        needed_interview_ids.add(c["link_id"])
+
+        await asyncio.to_thread(_collect_completed_needing_scores)
 
         if all_completed_candidates and needed_interview_ids:
             try:
@@ -419,47 +501,26 @@ async def get_dashboard_aggregated_data(
             except Exception as sync_e:
                 logger.warning(f"Error in batch composite score sync: {sync_e}")
 
-        for c in candidates_cursor:
-            email = c.get("candidate_email") or c.get("email")
-            clean_em = email.strip().lower() if email else ""
-            if clean_em:
-                seen_emails.add(clean_em)
-            
-            c["status"] = sync_session_status(c, now)
-            c["interview_count"] = email_counts.get(clean_em, 1) if clean_em else 1
-            c["interviews_count"] = c["interview_count"]
+        def _format_batch_candidates():
+            mutated = False
+            formatted_items = []
+            for item in candidates_cursor:
+                email = item.get("candidate_email") or item.get("email")
+                clean_em = email.strip().lower() if email else ""
+                if clean_em:
+                    seen_emails.add(clean_em)
+                raw_key = str(item.get("_id"))
+                formatted_item, changed = _format_dashboard_candidate(item, admin_map, sa_prefix, email_counts, now, sync_status=False)
+                if changed or formatted_item.get("status") != initial_statuses.get(raw_key):
+                    mutated = True
+                formatted_items.append(formatted_item)
+            return formatted_items, mutated
 
-            # Ensure score and avg_score are always identical and properly formatted
-            db_avg = c.get("avg_score")
-            db_score = c.get("score")
-            if db_avg is not None and db_score != db_avg:
-                c["score"] = db_avg
-                try:
-                    raw_id = c.get("_id")
-                    if raw_id:
-                        asyncio.create_task(asyncio.to_thread(
-                            interview_sessions_collection.update_one,
-                            {"_id": raw_id},
-                            {"$set": {"score": db_avg}}
-                        ))
-                except Exception:
-                    pass
-            elif db_score is not None and db_avg is None:
-                c["avg_score"] = db_score
-            
-            creator_id = c.get("created_by")
-            creator = admin_map.get(str(creator_id)) if creator_id else None
-            su_prefix = (creator.get("name") or creator.get("username") or "AD")[:2].upper() if creator else sa_prefix
-            
-            c_name = c.get("candidate_name") or "CA"
-            ca_prefix = c_name[:2].upper()
-            
-            base_id = str(c["_id"])
-            c["candidate_id"] = f"{sa_prefix}{su_prefix}{ca_prefix}{base_id[-4:] if len(base_id) >= 4 else base_id}"
-            
-            c["id"] = base_id
-            c["_id"] = base_id
-            candidates_list.append(c)
+        formatted_batch, status_mutated = await asyncio.to_thread(_format_batch_candidates)
+        candidates_list.extend(formatted_batch)
+        if status_mutated:
+            await invalidate_dashboard_stats_cache(current_admin, admin_id=admin_id)
+            stats_data = await get_dashboard_stats(admin_id=admin_id, current_admin=current_admin)
             
         for app in apps:
             email = app.get("email")
@@ -882,4 +943,101 @@ async def get_dashboard_aggregated_data(
                 "creditRequests": []
             })
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/admin/dashboard-records")
+@router.get("/api/admin/dashboard-records")
+async def get_dashboard_records(
+    filter_type: str,
+    admin_id: Optional[str] = None,
+    current_admin: dict = Depends(get_current_admin_details),
+):
+    """Return all matching dashboard KPI/action-item records without the 1000-row overview cap."""
+    normalized_filter = (filter_type or "").strip().lower()
+    valid_filters = {"pending", "expired", "live", "started", "completed", "rejected", "high_scores", "alerts"}
+    if normalized_filter not in valid_filters:
+        raise HTTPException(status_code=400, detail=f"Unsupported filter_type: {filter_type}")
+
+    base_filter = await asyncio.to_thread(_build_dashboard_session_filter, current_admin, admin_id)
+    now = datetime.now(timezone.utc)
+
+    query: Dict[str, Any] = {**base_filter}
+    if normalized_filter == "pending":
+        query["status"] = "pending"
+    elif normalized_filter == "expired":
+        query["$or"] = [
+            {"status": "expired"},
+            {"status": "pending", "expires_at": {"$ne": None}},
+            {"status": "pending", "last_heartbeat_at": {"$ne": None}},
+        ]
+    elif normalized_filter in ("live", "started", "alerts"):
+        query["status"] = "started"
+    elif normalized_filter == "completed":
+        query["status"] = "completed"
+    elif normalized_filter == "rejected":
+        query["decision"] = "rejected"
+    elif normalized_filter == "high_scores":
+        query["$or"] = [{"score": {"$gte": 80}}, {"avg_score": {"$gte": 80}}]
+
+    def _load_and_format():
+        rows = list(interview_sessions_collection.find(query, DASHBOARD_CANDIDATE_PROJECTION).sort("created_at", -1))
+        admins_in_company = list(admins_collection.find(
+            {"company_id": current_admin.get("company_id")},
+            {"name": 1, "username": 1, "role": 1},
+        ))
+        admin_map, sa_prefix = _build_admin_prefix_map(admins_in_company)
+        mutated = False
+        formatted = []
+        for row in rows:
+            item, changed = _format_dashboard_candidate(row, admin_map, sa_prefix, None, now, sync_status=True)
+            if changed:
+                mutated = True
+            formatted.append(item)
+        return formatted, mutated
+
+    records, status_mutated = await asyncio.to_thread(_load_and_format)
+
+    if normalized_filter in ("live", "alerts"):
+        snapshots = await _load_live_snapshots([r.get("link_id", "") for r in records if r.get("link_id")])
+        enriched = []
+        for r in records:
+            snap = snapshots.get(r.get("link_id", ""), {})
+            online = False
+            if snap.get("ts"):
+                try:
+                    ts_dt = datetime.fromisoformat(snap["ts"].replace("Z", "+00:00"))
+                    online = (now - ts_dt).total_seconds() < 60
+                except Exception:
+                    pass
+            alerts_count = int(snap.get("proctoring_alerts", 0) or 0)
+            r["online"] = online
+            r["proctoring_alerts"] = alerts_count
+            st = (r.get("status") or "").lower()
+            if normalized_filter == "alerts" and alerts_count > 0:
+                enriched.append(r)
+            elif normalized_filter == "live" and (st == "started" or online):
+                enriched.append(r)
+        records = enriched
+    elif normalized_filter == "pending":
+        records = [r for r in records if (r.get("status") or "").lower() == "pending"]
+    elif normalized_filter == "expired":
+        records = [r for r in records if (r.get("status") or "").lower() == "expired"]
+    elif normalized_filter == "started":
+        records = [r for r in records if (r.get("status") or "").lower() == "started"]
+    elif normalized_filter == "completed":
+        records = [r for r in records if (r.get("status") or "").lower() == "completed"]
+    elif normalized_filter == "rejected":
+        records = [r for r in records if (r.get("decision") or "").lower() == "rejected"]
+    elif normalized_filter == "high_scores":
+        records = [r for r in records if float(r.get("score") or r.get("avg_score") or 0) >= 80]
+
+    if status_mutated:
+        await invalidate_dashboard_stats_cache(current_admin, admin_id=admin_id)
+        await _invalidate_dash_agg_cache(current_admin, admin_id=admin_id)
+
+    return jsonable_encoder({
+        "records": records,
+        "total": len(records),
+        "status_updated": status_mutated,
+    })
 

@@ -40,7 +40,7 @@ const MODEL_URLS = {
     'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite',
 };
 
-const OBJECT_DETECTOR_SCORE_THRESHOLD = 0.30;
+const OBJECT_DETECTOR_SCORE_THRESHOLD = 0.18;
 
 const LANDMARK = {
   NOSE_TIP: 1,
@@ -58,6 +58,8 @@ const LANDMARK = {
 let faceLandmarker = null;
 let objectDetector = null;
 let modelsLoaded = false;
+let stationaryBoxes = []; // tracks stationary desk objects: [{ x, y, count }]
+let candidatePos = { x: 0.5, y: 0.45, width: 0.25, found: false };
 
 /* ── Helpers ───────────────────────────────────────────────────────────────── */
 function faceBoxWidth(landmarks) {
@@ -68,6 +70,24 @@ function faceBoxWidth(landmarks) {
     if (p.x > maxX) maxX = p.x;
   }
   return maxX - minX;
+}
+
+function getFaceBoundingBox(landmarks) {
+  if (!landmarks?.length) return null;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of landmarks) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return {
+    minX, maxX, minY, maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+    centerX: (minX + maxX) / 2,
+    centerY: (minY + maxY) / 2,
+  };
 }
 
 function computeHeadPose(landmarks) {
@@ -113,165 +133,171 @@ function computeIoU(boxA, boxB) {
   return unionArea > 0 ? interArea / unionArea : 0;
 }
 
-const BENIGN_OBJECTS = [
-  'bottle', 'cup', 'wine glass', 'bowl', 'mug', 'book', 'mouse',
-  'apple', 'orange', 'banana', 'laptop', 'keyboard', 'tv', 'monitor',
-  'chair', 'couch', 'clock', 'tie', 'remote'
-];
-
 function extractPhoneCandidates(detections, faceLandmarks, bitmap, pose) {
   const candidates = [];
+  const nextStationary = [];
 
-  // Identify all high-confidence benign desk/handheld objects (bottles, cups, mugs, books)
-  const benignDetections = [];
   for (const d of detections) {
-    const topCat = d.categories?.[0];
-    if (topCat) {
-      const catName = (topCat.categoryName || '').toLowerCase();
-      if (BENIGN_OBJECTS.some((b) => catName.includes(b))) {
-        benignDetections.push({
-          label: catName,
-          score: topCat.score || 0,
-          boundingBox: d.boundingBox,
-        });
+    if (!d.boundingBox || !bitmap) continue;
+
+    const cats = d.categories ?? [];
+    if (cats.length === 0) continue;
+
+    const cellCat = cats.find(c => {
+      const name = (c.categoryName || '').toLowerCase();
+      return name.includes('cell phone') || name === 'phone' || name.includes('mobile');
+    });
+
+    const mouseCat = cats.find(c => (c.categoryName || '').toLowerCase().includes('mouse'));
+    const cupCat = cats.find(c => ['cup', 'bottle', 'mug', 'wine glass', 'bowl'].some(k => (c.categoryName || '').toLowerCase().includes(k)));
+    const remoteCat = cats.find(c => (c.categoryName || '').toLowerCase().includes('remote'));
+    const laptopCat = cats.find(c => ['laptop', 'keyboard', 'tv', 'monitor'].some(k => (c.categoryName || '').toLowerCase().includes(k)));
+    const bookCat = cats.find(c => (c.categoryName || '').toLowerCase().includes('book'));
+
+    const cellScore = cellCat?.score || 0;
+    const remoteScore = remoteCat?.score || 0;
+
+    // Geometry calculations
+    const boxW = d.boundingBox.width;
+    const boxH = d.boundingBox.height;
+    const boxAreaNorm = (boxW * boxH) / (bitmap.width * bitmap.height);
+    const boxWidthNorm = boxW / bitmap.width;
+    const boxHeightNorm = boxH / bitmap.height;
+    const boxMaxDim = Math.max(boxWidthNorm, boxHeightNorm);
+    const centerNormX = (d.boundingBox.originX + boxW / 2) / bitmap.width;
+    const centerNormY = (d.boundingBox.originY + boxH / 2) / bitmap.height;
+
+    // Discard tiny noise specks (< 0.7% frame area or < 2.5% dimensions)
+    if (boxAreaNorm < 0.007 || (boxWidthNorm < 0.025 && boxHeightNorm < 0.025)) continue;
+
+    // Discard oversized background / full-frame artifacts
+    if (boxAreaNorm > 0.65) continue;
+
+    // Aspect ratio:
+    // Smartphones from front, back, portrait, landscape, or tilted at 45 deg: 1.0 to 2.65.
+    // Extremely narrow sticks (> 2.75) are TV remotes, pens, cables, or monitor bezels.
+    const aspectRatio = Math.max(boxW, boxH) / Math.max(1, Math.min(boxW, boxH));
+    if (aspectRatio > 2.75) continue;
+
+    // 1. Strict Competitor Class Rejection:
+    // A. Computer mouse rejection:
+    // A mouse rests on the desk (centerNormY > 0.65). If mouseCat is detected on the desk, discard!
+    if (mouseCat && centerNormY > 0.65 && mouseCat.score >= 0.20 && mouseCat.score >= (cellScore - 0.08)) {
+      continue;
+    }
+
+    // B. Cup, mug, water bottle rejection:
+    if (cupCat && cupCat.score >= 0.25 && cupCat.score > cellScore) {
+      continue;
+    }
+
+    // C. Laptop, keyboard, monitor rejection:
+    if (laptopCat && laptopCat.score >= 0.35) continue;
+    if (
+      d.boundingBox.originY + boxH >= bitmap.height * 0.92 &&
+      boxWidthNorm > 0.38 &&
+      !(cellCat && cellScore >= 0.45 && aspectRatio <= 2.45 && boxWidthNorm < 0.55)
+    ) {
+      continue; // candidate's laptop chassis
+    }
+
+    // D. Large textbooks / binders:
+    if (bookCat && bookCat.score >= 0.45 && boxAreaNorm > 0.08) continue;
+
+    // 2. Stationary Desk Object Suppression:
+    // Computer mice, mouse pads, desk stands, chargers, stationery sit motionless on the desk.
+    // Never suppress a confident explicit "cell phone" detection (e.g. phone propped on a stand).
+    const prevMatch = stationaryBoxes.find(b => Math.hypot(centerNormX - b.x, centerNormY - b.y) < 0.025);
+    const staticCount = prevMatch ? prevMatch.count + 1 : 1;
+    nextStationary.push({ x: centerNormX, y: centerNormY, count: staticCount });
+
+    const isConfidentCellPhone = Boolean(cellCat && cellScore >= 0.40);
+    if (
+      !isConfidentCellPhone &&
+      centerNormY > 0.65 &&
+      (centerNormX < 0.35 || centerNormX > 0.65) &&
+      staticCount >= 4
+    ) {
+      continue;
+    }
+
+    // 3. Facial Relative Geometry (Eyeglasses, Earbuds, Bare Hands on Chin)
+    if (faceLandmarks && faceLandmarks.length >= 468) {
+      const forehead = faceLandmarks[LANDMARK.FOREHEAD];
+      const chin = faceLandmarks[LANDMARK.CHIN];
+      const faceHeight = (forehead && chin) ? Math.max(0.12, Math.abs(chin.y - forehead.y)) : 0.20;
+      const noseTip = faceLandmarks[LANDMARK.NOSE_TIP];
+      const eyeL = faceLandmarks[LANDMARK.EYE_OUTER_LEFT];
+      const eyeR = faceLandmarks[LANDMARK.EYE_OUTER_RIGHT];
+      const earLeft = faceLandmarks[LANDMARK.EAR_LEFT];
+      const earRight = faceLandmarks[LANDMARK.EAR_RIGHT];
+
+      // A. Bare Hand / Fist Resting on Chin (Candidate resting head on hand while thinking)
+      if (chin) {
+        const distToChin = Math.hypot(centerNormX - chin.x, centerNormY - chin.y);
+        if (distToChin < faceHeight * 0.22 && boxAreaNorm < 0.035 && cellScore < 0.60) {
+          continue; // Resting chin on bare fist/hand
+        }
       }
+
+      // B. Eyeglasses / Spectacles suppression (bridge of nose between eyes)
+      if (noseTip && eyeL && eyeR) {
+        const eyeCenterY = (eyeL.y + eyeR.y) / 2;
+        const eyeCenterX = (eyeL.x + eyeR.x) / 2;
+        const distToGlasses = Math.hypot(centerNormX - eyeCenterX, centerNormY - eyeCenterY);
+        if (distToGlasses < faceHeight * 0.22 && boxHeightNorm < faceHeight * 0.28 && cellScore < 0.65) {
+          continue; // Spectacles frames false positive
+        }
+      }
+
+      // C. Earbuds suppression (AirPods, tiny in-ear audio devices)
+      const distToEarL = earLeft ? Math.hypot(centerNormX - earLeft.x, centerNormY - earLeft.y) : Infinity;
+      const distToEarR = earRight ? Math.hypot(centerNormX - earRight.x, centerNormY - earRight.y) : Infinity;
+      const minDistToEar = Math.min(distToEarL, distToEarR);
+
+      if (minDistToEar < faceHeight * 0.35) {
+        // Real phone held to ear is large and covers cheek/jaw (>= 32% face height).
+        // Tiny in-ear earbud artifacts are compact (< 28% face height and < 2.5% frame area).
+        if (boxMaxDim < faceHeight * 0.28 && boxAreaNorm < 0.025 && cellScore < 0.55) {
+          continue; // Suppressed: earbud artifact
+        }
+      }
+    }
+
+    // 4. Smartphone Classification: Front, Back, Tilted, Landscape, Portrait
+    // Case A: Model explicitly classifies as "cell phone" (front, screen, edges, tilted)
+    let finalPhoneScore = 0;
+    if (cellCat && cellScore >= 0.20) {
+      finalPhoneScore = cellScore;
+    }
+
+    // Case B: Back of phone / phone case / matte back without screen
+    // COCO sometimes predicts "remote" for handheld phone backs without an active screen.
+    // Require stronger confidence and strict smartphone dimensions to avoid remote/wallet false positives.
+    if (
+      remoteCat &&
+      (remoteScore >= 0.42 || (remoteScore >= 0.30 && cellScore >= 0.12)) &&
+      aspectRatio >= 1.25 &&
+      aspectRatio <= 2.45 &&
+      boxAreaNorm >= 0.015 &&
+      boxAreaNorm <= 0.30
+    ) {
+      const scaledRemote = remoteScore * 0.78;
+      if (scaledRemote > finalPhoneScore) {
+        finalPhoneScore = scaledRemote;
+      }
+    }
+
+    if (finalPhoneScore >= 0.20) {
+      candidates.push({
+        score: finalPhoneScore,
+        label: 'cell phone',
+        boundingBox: d.boundingBox,
+      });
     }
   }
 
-  // Pre-compute face geometry if face landmarks are available
-  const forehead = (faceLandmarks && faceLandmarks.length >= 468) ? faceLandmarks[LANDMARK.FOREHEAD] : null;
-  const chin = (faceLandmarks && faceLandmarks.length >= 468) ? faceLandmarks[LANDMARK.CHIN] : null;
-  const faceHeight = (forehead && chin) ? Math.max(0.12, Math.abs(chin.y - forehead.y)) : 0.20;
-  const earLeft = (faceLandmarks && faceLandmarks.length >= 468) ? faceLandmarks[LANDMARK.EAR_LEFT] : null;
-  const earRight = (faceLandmarks && faceLandmarks.length >= 468) ? faceLandmarks[LANDMARK.EAR_RIGHT] : null;
-  const noseTip = (faceLandmarks && faceLandmarks.length >= 468) ? faceLandmarks[LANDMARK.NOSE_TIP] : null;
-  const eyeL = (faceLandmarks && faceLandmarks.length >= 468) ? faceLandmarks[LANDMARK.EYE_OUTER_LEFT] : null;
-  const eyeR = (faceLandmarks && faceLandmarks.length >= 468) ? faceLandmarks[LANDMARK.EYE_OUTER_RIGHT] : null;
-
-  for (const d of detections) {
-    for (const cat of d.categories ?? []) {
-      const label = `${cat.categoryName ?? ''} ${cat.displayName ?? ''}`.toLowerCase();
-
-      // Explicitly reject non-phone classes (remotes, cameras, microphones, earphones, laptops)
-      const isExcluded =
-        label.includes('remote') ||
-        label.includes('camera') ||
-        label.includes('headphone') ||
-        label.includes('earphone') ||
-        label.includes('microphone') ||
-        label.includes('mic') ||
-        label.includes('laptop') ||
-        label.includes('keyboard') ||
-        label.includes('mouse') ||
-        label.includes('pen') ||
-        label.includes('book');
-
-      if (isExcluded) continue;
-
-      // Only target actual mobile / cell phones
-      const isTarget =
-        label === 'cell phone' ||
-        label === 'mobile phone' ||
-        label.includes('cell phone') ||
-        label.includes('mobile phone');
-
-      if (isTarget) {
-        const score = cat.score ?? 0;
-
-        // Discard low-confidence noise detections below 0.50
-        if (score < 0.50) {
-          continue;
-        }
-
-        // 1. Direct Competitor Suppression:
-        // If the top prediction for this bounding box is actually a benign object with higher score, ignore phone
-        const topCatName = (d.categories?.[0]?.categoryName || '').toLowerCase();
-        const topCatScore = d.categories?.[0]?.score || 0;
-        if (BENIGN_OBJECTS.some((b) => topCatName.includes(b)) && topCatScore >= score) {
-          continue;
-        }
-
-        // 2. Spatial Overlap Suppression:
-        // If this detection overlaps significantly with a detected desk object (e.g. laptop, cup, mouse)
-        let suppressedByOverlap = false;
-        for (const b of benignDetections) {
-          if (computeIoU(d.boundingBox, b.boundingBox) > 0.25 && b.score >= score * 0.9) {
-            suppressedByOverlap = true;
-            break;
-          }
-        }
-        if (suppressedByOverlap) {
-          continue;
-        }
-
-        // 3. Physical & Geometric Validation
-        if (bitmap && d.boundingBox) {
-          const boxW = d.boundingBox.width;
-          const boxH = d.boundingBox.height;
-          const boxAreaNorm = (boxW * boxH) / (bitmap.width * bitmap.height);
-          const boxWidthNorm = boxW / bitmap.width;
-          const boxHeightNorm = boxH / bitmap.height;
-          const boxMaxDim = Math.max(boxWidthNorm, boxHeightNorm);
-
-          // Discard tiny noise specks (< 1.2% frame area or < 4% width/height)
-          if (boxAreaNorm < 0.012 || boxWidthNorm < 0.04 || boxHeightNorm < 0.04) {
-            continue;
-          }
-
-          // Discard oversized boxes (> 38% frame area or > 60% in both dimensions)
-          if (boxAreaNorm > 0.38 || (boxWidthNorm > 0.60 && boxHeightNorm > 0.60)) {
-            continue;
-          }
-
-          // Aspect ratio validation: smartphones are elongated rectangles (typically 1.3:1 to 2.5:1)
-          const aspectRatio = Math.max(boxW, boxH) / Math.max(1, Math.min(boxW, boxH));
-          if (aspectRatio < 1.15 || aspectRatio > 3.6) {
-            continue;
-          }
-
-          // Relative to candidate face size:
-          if (faceLandmarks && faceLandmarks.length >= 468) {
-            // A real phone held in view is at least 25% of face height
-            if (boxMaxDim < faceHeight * 0.25) {
-              continue;
-            }
-
-            const centerX = (d.boundingBox.originX + boxW / 2) / bitmap.width;
-            const centerY = (d.boundingBox.originY + boxH / 2) / bitmap.height;
-
-            // Eyeglasses / Spectacles suppression (bridge of nose / eyes)
-            if (noseTip && eyeL && eyeR) {
-              const eyeCenterY = (eyeL.y + eyeR.y) / 2;
-              const eyeCenterX = (eyeL.x + eyeR.x) / 2;
-              const distToGlasses = Math.hypot(centerX - eyeCenterX, centerY - eyeCenterY);
-              if (distToGlasses < faceHeight * 0.25 && boxHeightNorm < faceHeight * 0.40) {
-                continue; // Spectacles frames false positive
-              }
-            }
-
-            // Headset, Earbuds, and Ear Profile Suppression (Both ears, any angle)
-            const distToEarL = earLeft ? Math.hypot(centerX - earLeft.x, centerY - earLeft.y) : Infinity;
-            const distToEarR = earRight ? Math.hypot(centerX - earRight.x, centerY - earRight.y) : Infinity;
-            const minDistToEar = Math.min(distToEarL, distToEarR);
-
-            if (minDistToEar < faceHeight * 0.45) {
-              // Real phone held to ear covers the cheek and jaw (box height >= 58% face height)
-              // In-ear earbuds or headphone cups are compact and don't extend down to jaw
-              if (boxHeightNorm < faceHeight * 0.58 && score < 0.80) {
-                continue; // Suppressed: earbud / headphone artifact
-              }
-            }
-          }
-        }
-
-        candidates.push({
-          score,
-          label: cat.categoryName || 'phone',
-          boundingBox: d.boundingBox,
-        });
-      }
-    }
-  }
+  stationaryBoxes = nextStationary;
   return candidates.sort((a, b) => b.score - a.score);
 }
 
@@ -291,21 +317,151 @@ function extractFrameFeatures(bitmap) {
   const faceResult   = faceLandmarker.detect(bitmap);
   const objectResult = objectDetector.detect(bitmap);
 
-  const faceLandmarks  = faceResult.faceLandmarks  ?? [];
-  const faceBlendshapes = faceResult.faceBlendshapes ?? [];
+  const rawFaceLandmarks   = faceResult.faceLandmarks   ?? [];
+  const rawFaceBlendshapes = faceResult.faceBlendshapes ?? [];
 
-  const score = blendshapeScorer(faceBlendshapes[0]?.categories);
-  const pose  = computeHeadPose(faceLandmarks[0]);
+  // Identify true candidate face vs secondary faces / reflections / handheld screens:
+  let candidateIndex = 0;
+  const faceBoxes = rawFaceLandmarks.map((lm, idx) => ({
+    idx,
+    landmarks: lm,
+    box: getFaceBoundingBox(lm),
+  }));
 
-  const primaryFaceWidth     = faceBoxWidth(faceLandmarks[0]);
-  const secondaryFaceWidths  = faceLandmarks.slice(1).map(faceBoxWidth);
+  if (faceBoxes.length === 1) {
+    candidateIndex = 0;
+    const b = faceBoxes[0].box;
+    if (b) {
+      candidatePos = { x: b.centerX, y: b.centerY, width: b.width, found: true };
+    }
+  } else if (faceBoxes.length > 1) {
+    // Score each face: true candidate is centered in the upper frame (0.20 < x < 0.80, y < 0.60)
+    // and closest to the established candidate position
+    let bestScore = -Infinity;
+    faceBoxes.forEach((fb, i) => {
+      const b = fb.box;
+      if (!b) return;
+      let s = b.width * 1.5;
+      if (candidatePos.found) {
+        const dist = Math.hypot(b.centerX - candidatePos.x, b.centerY - candidatePos.y);
+        s -= dist * 2.0;
+      } else {
+        const distFromCenter = Math.hypot(b.centerX - 0.5, b.centerY - 0.42);
+        s -= distFromCenter * 1.2;
+      }
+      if (b.centerY > 0.55) s -= 1.5;
+      if (s > bestScore) {
+        bestScore = s;
+        candidateIndex = i;
+      }
+    });
+
+    const chosenBox = faceBoxes[candidateIndex]?.box;
+    if (chosenBox && chosenBox.centerY <= 0.60) {
+      candidatePos.x = candidatePos.x * 0.8 + chosenBox.centerX * 0.2;
+      candidatePos.y = candidatePos.y * 0.8 + chosenBox.centerY * 0.2;
+      candidatePos.width = candidatePos.width * 0.8 + chosenBox.width * 0.2;
+      candidatePos.found = true;
+    }
+  }
+
+  const candidateFace = faceBoxes[candidateIndex]?.landmarks || null;
+  const candidateBox  = faceBoxes[candidateIndex]?.box || null;
+  const candidateBlendshapes = faceBoxes[candidateIndex] ? rawFaceBlendshapes[faceBoxes[candidateIndex].idx] : null;
+
+  const score = blendshapeScorer(candidateBlendshapes?.categories);
+  const pose  = computeHeadPose(candidateFace);
+
+  const primaryFaceWidth = candidateBox?.width || (candidateFace ? faceBoxWidth(candidateFace) : 0);
+
+  // Extract phone detections
+  const phoneCandidates = extractPhoneCandidates(objectResult.detections ?? [], candidateFace, bitmap, pose);
+
+  // Check secondary faces:
+  // Distinguish real human in room vs face on phone screen / photo / reflection
+  const secondaryFaceWidths = [];
+  const secondaryFaceBoxes = faceBoxes.filter((_, i) => i !== candidateIndex);
+
+  for (const sf of secondaryFaceBoxes) {
+    const sfBox = sf.box;
+    const lm = sf.landmarks;
+    const nose = lm[LANDMARK.NOSE_TIP];
+    const chin = candidateFace ? candidateFace[LANDMARK.CHIN] : null;
+
+    let isFaceOnPhone = false;
+    let overlapsDetectedPhone = false;
+
+    // A. Direct overlap with ANY detected phone bounding box
+    for (const phone of phoneCandidates) {
+      if (phone.boundingBox && bitmap && sfBox) {
+        const pMinX = (phone.boundingBox.originX - 25) / bitmap.width;
+        const pMinY = (phone.boundingBox.originY - 25) / bitmap.height;
+        const pMaxX = (phone.boundingBox.originX + phone.boundingBox.width + 25) / bitmap.width;
+        const pMaxY = (phone.boundingBox.originY + phone.boundingBox.height + 25) / bitmap.height;
+
+        if (sfBox.centerX >= pMinX && sfBox.centerX <= pMaxX && sfBox.centerY >= pMinY && sfBox.centerY <= pMaxY) {
+          isFaceOnPhone = true;
+          overlapsDetectedPhone = true;
+          break;
+        }
+      }
+    }
+
+    const isCompactFace = Boolean(sfBox && candidateBox && sfBox.width < candidateBox.width * 0.55);
+
+    // B. Compact face held clearly below candidate's chin (phone screen held in hand/lap)
+    if (!isFaceOnPhone && chin && sfBox && candidateBox && (phoneCandidates.length > 0 || isCompactFace)) {
+      if (sfBox.centerY > chin.y + candidateBox.height * 0.15 || (nose && nose.y > chin.y + candidateBox.height * 0.15)) {
+        isFaceOnPhone = true;
+      }
+    }
+
+    // C. Compact face held right against Candidate's Ear / Cheek
+    if (!isFaceOnPhone && candidateFace && sfBox && (phoneCandidates.length > 0 || isCompactFace)) {
+      const earL = candidateFace[LANDMARK.EAR_LEFT];
+      const earR = candidateFace[LANDMARK.EAR_RIGHT];
+      const candHeight = candidateBox ? candidateBox.height : 0.25;
+      const dL = earL ? Math.hypot(sfBox.centerX - earL.x, sfBox.centerY - earL.y) : Infinity;
+      const dR = earR ? Math.hypot(sfBox.centerX - earR.x, sfBox.centerY - earR.y) : Infinity;
+      if (Math.min(dL, dR) < candHeight * 0.55) {
+        isFaceOnPhone = true;
+      }
+    }
+
+    // D. If ANY phone candidate is already detected in the frame, a secondary face is on that device
+    if (!isFaceOnPhone && phoneCandidates.length > 0) {
+      isFaceOnPhone = true;
+    }
+
+    if (isFaceOnPhone) {
+      // Boost strongly when corroborated by ObjectDetector; otherwise use moderate score for multi-frame confirmation
+      const synthesizedScore = overlapsDetectedPhone || phoneCandidates.length > 0 ? 0.85 : 0.45;
+      if (!phoneCandidates.some(p => p.score >= synthesizedScore)) {
+        phoneCandidates.push({
+          score: synthesizedScore,
+          label: 'cell phone (screen face detected)',
+          boundingBox: sfBox && bitmap ? {
+            originX: Math.max(0, sfBox.minX * bitmap.width),
+            originY: Math.max(0, sfBox.minY * bitmap.height),
+            width: sfBox.width * bitmap.width,
+            height: sfBox.height * bitmap.height,
+          } : null,
+        });
+      }
+    } else {
+      // Genuine second person in the room (standing/sitting upright beside/behind candidate)
+      secondaryFaceWidths.push(sfBox ? sfBox.width : faceBoxWidth(lm));
+    }
+  }
 
   const blendshapeJawOpen  = score('jawOpen');
-  const geometricJawOpen   = computeMouthOpenness(faceLandmarks[0]);
+  const geometricJawOpen   = computeMouthOpenness(candidateFace);
   const jawOpenScore       = Math.max(blendshapeJawOpen, geometricJawOpen * 0.7);
 
+  const effectiveFaceCount = candidateFace ? (1 + secondaryFaceWidths.length) : 0;
+
   return {
-    faceCount: Math.max(faceLandmarks.length, faceBlendshapes.length),
+    faceCount: effectiveFaceCount,
     primaryFaceWidth,
     secondaryFaceWidths,
     headYaw: pose.yaw,
@@ -320,7 +476,7 @@ function extractFrameFeatures(bitmap) {
       downRight: score('eyeLookDownRight'),
       downLeft:  score('eyeLookDownLeft'),
     },
-    phoneCandidates: extractPhoneCandidates(objectResult.detections ?? [], faceLandmarks[0], bitmap, pose),
+    phoneCandidates,
     jawOpenScore,
   };
 }
