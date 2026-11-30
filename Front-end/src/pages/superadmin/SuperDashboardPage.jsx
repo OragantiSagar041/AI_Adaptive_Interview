@@ -35,7 +35,8 @@ import {
   TrendingDown,
   Users,
   ArrowRight,
-  Eye
+  Eye,
+  LayoutGrid
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -106,7 +107,7 @@ function renderTrend(trend, goodIsUp = true) {
 
 export default function SuperDashboardPage() {
   const navigate = useNavigate();
-  const { handleOpenLiveStreamAction } = useOutletContext() || {};
+  const { handleOpenLiveStreamAction, handleOpenMultiLiveStreamAction } = useOutletContext() || {};
   const dispatch = useDispatch();
   const adminUser = useSelector(state => state.auth.adminUser);
   const userFeatures = adminUser?.plan_features || [];
@@ -958,9 +959,20 @@ export default function SuperDashboardPage() {
 
       {/* Live Interview Sessions */}
       <Card className="bg-white dark:bg-slate-800/60 text-slate-900 dark:text-white border-slate-200 dark:border-slate-700 shadow-sm">
-        <CardHeader className="pb-2">
-          <CardTitle className="text-base">Live Interview Sessions</CardTitle>
-          <CardDescription>Active and recently monitored candidate sessions.</CardDescription>
+        <CardHeader className="pb-2 flex flex-row items-center justify-between">
+          <div>
+            <CardTitle className="text-base">Live Interview Sessions</CardTitle>
+            <CardDescription>Active and recently monitored candidate sessions.</CardDescription>
+          </div>
+          {handleOpenMultiLiveStreamAction && liveSessions?.some(s => s.online) && (
+            <button
+              onClick={() => handleOpenMultiLiveStreamAction()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors cursor-pointer shadow-sm border-none"
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              Open Multi-Stream Grid ({liveSessions.filter(s => s.online).length})
+            </button>
+          )}
         </CardHeader>
         <div className="px-6 pb-6 overflow-x-auto">
           {(!liveSessions || liveSessions.length === 0) ? (

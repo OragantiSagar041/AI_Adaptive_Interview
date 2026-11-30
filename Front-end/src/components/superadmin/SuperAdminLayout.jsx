@@ -960,7 +960,7 @@ export default function SuperAdminLayout() {
                       </button>
                     </div>
                   ) : (
-                    <Outlet context={{ handleOpenLiveStreamAction }} />
+                    <Outlet context={{ handleOpenLiveStreamAction, handleOpenMultiLiveStreamAction: () => setIsMultiLiveStreamOpen(true) }} />
                   )}
               </div>
             </div>
