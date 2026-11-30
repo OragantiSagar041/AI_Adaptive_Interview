@@ -373,7 +373,7 @@ def get_admin_qualified(pipeline: Optional[str] = "all", current_admin: dict = D
     
     sessions = []
     if pipeline in ["all", "hireiq"]:
-        query = {"company_id": company_id, "decision": "selected", "created_by": admin_id}
+        query = {"company_id": company_id, "decision": "selected", "created_by": admin_id, "is_deactivated": {"$ne": True}}
         sessions = list(interview_sessions_collection.find(query).sort("created_at", -1))
         
     apps = []
@@ -454,7 +454,7 @@ def get_admin_rejected(pipeline: Optional[str] = "all", current_admin: dict = De
     
     sessions = []
     if pipeline in ["all", "hireiq"]:
-        query = {"company_id": company_id, "decision": "rejected", "created_by": admin_id}
+        query = {"company_id": company_id, "decision": "rejected", "created_by": admin_id, "is_deactivated": {"$ne": True}}
         sessions = list(interview_sessions_collection.find(query).sort("created_at", -1))
         
     apps = []
@@ -583,11 +583,13 @@ async def superadmin_recruitment_funnel(adminId: Optional[str] = None, current_a
             if cached and time.monotonic() - cached[0] < _LOCAL_CACHE_TTL:
                 return cached[1]
 
-        base_q = {}
+        base_q = {"is_deactivated": {"$ne": True}}
         if current_admin.get("role") != "master":
             base_q["company_id"] = company_id
         if adminId:
             base_q["created_by"] = adminId
+        elif current_admin.get("role") in ["super_admin", "superadmin"]:
+            base_q["created_by"] = {"$in": _get_authorized_creator_ids(current_admin)}
 
         # 2. Parallelize stage count queries
         total_fut = asyncio.to_thread(interview_sessions_collection.count_documents, base_q)
@@ -673,13 +675,15 @@ async def superadmin_platform_analytics(adminId: Optional[str] = None, current_a
             if cached and time.monotonic() - cached[0] < _LOCAL_CACHE_TTL:
                 return cached[1]
 
-        base_q = {"company_id": company_id}
+        base_q = {"is_deactivated": {"$ne": True}}
+        if current_admin.get("role") != "master":
+            base_q["company_id"] = company_id
         allowed_ids = _get_authorized_creator_ids(current_admin)
         if adminId:
             if current_admin.get("role") in ["super_admin", "superadmin"] and adminId not in allowed_ids:
                 raise HTTPException(status_code=403, detail="Not authorized to view this admin's data")
             base_q["created_by"] = adminId
-        else:
+        elif current_admin.get("role") in ["super_admin", "superadmin"]:
             base_q["created_by"] = {"$in": allowed_ids}
 
         # 2. Parallelize queries
@@ -772,12 +776,14 @@ def get_superadmin_qualified(adminId: Optional[str] = None, pipeline: Optional[s
     
     allowed_ids = _get_authorized_creator_ids(current_admin)
     if pipeline in ["all", "hireiq"]:
-        query = {"company_id": current_admin.get("company_id"), "decision": "selected"}
+        query = {"decision": "selected", "is_deactivated": {"$ne": True}}
+        if current_admin.get("role") != "master":
+            query["company_id"] = current_admin.get("company_id")
         if adminId:
             if current_admin.get("role") in ["super_admin", "superadmin"] and adminId not in allowed_ids:
                 raise HTTPException(status_code=403, detail="Not authorized to view this admin's data")
             query["created_by"] = adminId
-        else:
+        elif current_admin.get("role") in ["super_admin", "superadmin"]:
             query["created_by"] = {"$in": allowed_ids}
         sessions = list(interview_sessions_collection.find(query).sort("created_at", -1))
     
@@ -785,12 +791,14 @@ def get_superadmin_qualified(adminId: Optional[str] = None, pipeline: Optional[s
     apps = []
     if pipeline in ["all", "ai_calling"]:
         try:
-            jobs_query = {"company_id": current_admin.get("company_id")}
+            jobs_query = {}
+            if current_admin.get("role") != "master":
+                jobs_query["company_id"] = current_admin.get("company_id")
             if adminId:
                 if current_admin.get("role") in ["super_admin", "superadmin"] and adminId not in allowed_ids:
                     raise HTTPException(status_code=403, detail="Not authorized to view this admin's data")
                 jobs_query["admin_id"] = adminId
-            else:
+            elif current_admin.get("role") in ["super_admin", "superadmin"]:
                 jobs_query["admin_id"] = {"$in": allowed_ids}
             jobs = list(jobs_collection.find(jobs_query))
             job_ids = [j.get("job_id") for j in jobs if j.get("job_id")]
@@ -865,12 +873,14 @@ def get_superadmin_rejected(adminId: Optional[str] = None, pipeline: Optional[st
     
     allowed_ids = _get_authorized_creator_ids(current_admin)
     if pipeline in ["all", "hireiq"]:
-        query = {"company_id": current_admin.get("company_id"), "decision": "rejected"}
+        query = {"decision": "rejected", "is_deactivated": {"$ne": True}}
+        if current_admin.get("role") != "master":
+            query["company_id"] = current_admin.get("company_id")
         if adminId:
             if current_admin.get("role") in ["super_admin", "superadmin"] and adminId not in allowed_ids:
                 raise HTTPException(status_code=403, detail="Not authorized to view this admin's data")
             query["created_by"] = adminId
-        else:
+        elif current_admin.get("role") in ["super_admin", "superadmin"]:
             query["created_by"] = {"$in": allowed_ids}
         sessions = list(interview_sessions_collection.find(query).sort("created_at", -1))
     
@@ -878,12 +888,14 @@ def get_superadmin_rejected(adminId: Optional[str] = None, pipeline: Optional[st
     apps = []
     if pipeline in ["all", "ai_calling"]:
         try:
-            jobs_query = {"company_id": current_admin.get("company_id")}
+            jobs_query = {}
+            if current_admin.get("role") != "master":
+                jobs_query["company_id"] = current_admin.get("company_id")
             if adminId:
                 if current_admin.get("role") in ["super_admin", "superadmin"] and adminId not in allowed_ids:
                     raise HTTPException(status_code=403, detail="Not authorized to view this admin's data")
                 jobs_query["admin_id"] = adminId
-            else:
+            elif current_admin.get("role") in ["super_admin", "superadmin"]:
                 jobs_query["admin_id"] = {"$in": allowed_ids}
             jobs = list(jobs_collection.find(jobs_query))
             job_ids = [j.get("job_id") for j in jobs if j.get("job_id")]

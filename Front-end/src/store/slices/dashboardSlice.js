@@ -48,7 +48,14 @@ export const loadSuperAdminDashboard = createAsyncThunk(
     }
   },
   {
-    condition: (_, { getState }) => getState().dashboard?.status !== 'loading'
+    condition: (arg = null, { getState }) => {
+      const { dashboard } = getState()
+      const isSummary = typeof arg === 'object' && arg !== null && !!arg.summaryOnly
+      if (isSummary) {
+        return dashboard?.status !== 'loading' && dashboard?.summaryStatus !== 'loading'
+      }
+      return dashboard?.status !== 'loading'
+    }
   }
 )
 
@@ -146,6 +153,7 @@ const dashboardSlice = createSlice({
     liveSessions: [],
     candidates: [],
     status: 'idle',
+    summaryStatus: 'idle',
     error: null
   },
   reducers: {
@@ -195,11 +203,21 @@ const dashboardSlice = createSlice({
         state.status = 'failed'
         state.error = action.payload
       })
-      .addCase(loadSuperAdminDashboard.pending, (state) => {
-        state.status = 'loading'
+      .addCase(loadSuperAdminDashboard.pending, (state, action) => {
+        const isSummary = typeof action.meta.arg === 'object' && action.meta.arg !== null && !!action.meta.arg.summaryOnly
+        if (isSummary) {
+          state.summaryStatus = 'loading'
+        } else {
+          state.status = 'loading'
+        }
       })
       .addCase(loadSuperAdminDashboard.fulfilled, (state, action) => {
-        state.status = 'succeeded'
+        const isSummary = typeof action.meta.arg === 'object' && action.meta.arg !== null && !!action.meta.arg.summaryOnly
+        if (isSummary) {
+          state.summaryStatus = 'succeeded'
+        } else {
+          state.status = 'succeeded'
+        }
         const payload = typeof action.payload === 'object' && action.payload ? action.payload : {}
         const safeStats = payload.dbStats || {
           total: '--', pending: '--', completed: '--', started: '--', expired: '--', selected: '--', rejected: '--', avg_score: '--', today: '--'
@@ -212,11 +230,18 @@ const dashboardSlice = createSlice({
         state.ongoingCodingCount = payload.ongoingCodingCount || 0
         state.ongoingMonitoredCount = payload.ongoingMonitoredCount || 0
         state.liveSessions = payload.liveSessions || [];
-        state.candidates = payload.candidates || [];
+        if (!isSummary) {
+          state.candidates = payload.candidates || [];
+        }
       })
       .addCase(loadSuperAdminDashboard.rejected, (state, action) => {
-        state.status = 'failed'
-        state.error = action.payload
+        const isSummary = typeof action.meta.arg === 'object' && action.meta.arg !== null && !!action.meta.arg.summaryOnly
+        if (isSummary) {
+          state.summaryStatus = 'failed'
+        } else {
+          state.status = 'failed'
+          state.error = action.payload
+        }
       })
       .addCase(loadRecruitmentFunnel.fulfilled, (state, action) => {
         state.funnelData = Array.isArray(action.payload) ? action.payload : []

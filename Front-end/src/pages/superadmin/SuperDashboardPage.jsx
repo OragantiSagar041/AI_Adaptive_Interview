@@ -368,7 +368,7 @@ export default function SuperDashboardPage() {
                 </ResponsiveContainer>
               </div>
               <div className="mt-3 flex items-center justify-end text-[11px]">
-                <span className="text-indigo-500 font-medium cursor-pointer flex items-center hover:underline" onClick={() => navigate('/superadmin/interviews')}>
+                <span className="text-indigo-500 font-medium cursor-pointer flex items-center hover:underline" onClick={() => { dispatch(setStatusFilter('all')); navigate('/superadmin/interviews'); }}>
                   View trend <ArrowRight className="w-3 h-3 ml-0.5" />
                 </span>
               </div>
