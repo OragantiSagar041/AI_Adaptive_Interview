@@ -1,5 +1,5 @@
 export function getComputedStatus(candidate) {
-  return candidate.status || 'pending'
+  return String(candidate?.status || 'pending').trim().toLowerCase()
 }
 
 const INDIAN_TIMEZONE = 'Asia/Kolkata'

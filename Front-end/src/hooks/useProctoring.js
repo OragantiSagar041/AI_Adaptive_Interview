@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 // ── Tunable thresholds (Production Calibrated to eliminate false alarms) ──
 const DETECT_INTERVAL_MS = Number(import.meta.env?.VITE_PROCTORING_INTERVAL_MS) || 250          // frame cadence (4 FPS, detects within sub-second)
-const PHONE_ALERT_CONFIDENCE = Number(import.meta.env?.VITE_PROCTORING_PHONE_CONFIDENCE) || 0.55 // calibrated threshold: reliably detects handheld phones from any angle while eliminating noise/false alarms
-const PHONE_CONSECUTIVE_FRAMES = 4      // 4 frames (~1.0s) of sustained visibility required to detect reliably while eliminating glints
-const PHONE_COOLDOWN_MS = 20000         // 20 seconds cooldown between phone alerts
+const PHONE_ALERT_CONFIDENCE = Number(import.meta.env?.VITE_PROCTORING_PHONE_CONFIDENCE) || 0.25 // calibrated threshold: detects handheld phones cleanly without low-confidence noise
+const PHONE_CONSECUTIVE_FRAMES = 2      // minimum 2 frames (~0.5s) of sustained visibility to eliminate 1-frame spikes
+const PHONE_COOLDOWN_MS = 4000          // 4 seconds cooldown between phone alerts (responsive for candidate testing)
 
 const MULTI_FACE_CONSECUTIVE_FRAMES = 6 // 6 consecutive frames (~2.4s) to ignore background posters/glitches
 const NO_FACE_CONSECUTIVE_FRAMES = 12   // 12 consecutive frames (~4.8s) allows sneezing / natural posture shifts
@@ -223,8 +223,9 @@ export function useProctoring({
   const intervalRef = useRef(null)
   const screenCheckIntervalRef = useRef(null)
   const inFlightRef = useRef(false)
-  const streakRef = useRef({ multiFace: 0, noFace: 0, phone: 0, eyeAway: 0 })
+  const streakRef = useRef({ multiFace: 0, noFace: 0, phone: 0, phoneScore: 0, eyeAway: 0 })
   const lastPhoneAlertTimeRef = useRef(0)
+  const phoneStickyUntilRef = useRef(0)
   const lastScreenAlertTimeRef = useRef(0)
 
   // ── Dedicated 3-Strike Screen Casting Management (4s grace per strike) ───
@@ -401,16 +402,50 @@ export function useProctoring({
     } = features
     const streak = streakRef.current
 
-    // 1 + 2. Face detection / multi-face detection
+    // 1. Mobile Phone Detection (Sustained Multi-Frame Accumulator)
+    // Reliable sub-second detection across angles while rejecting single-frame glitches
+    const topPhone = phoneCandidates?.length > 0 ? phoneCandidates[0] : null
+    const isPhoneConfident = Boolean(topPhone && topPhone.score >= PHONE_ALERT_CONFIDENCE)
+    const now = Date.now()
+
+    if (isPhoneConfident) {
+      streak.phone = Math.min(10, (streak.phone || 0) + 1)
+      streak.phoneScore = Math.min(2.0, (streak.phoneScore || 0) + Math.min(0.55, topPhone.score * 1.5))
+      phoneStickyUntilRef.current = now + 1200
+    } else {
+      streak.phone = Math.max(0, (streak.phone || 0) - 1)
+      streak.phoneScore = Math.max(0, (streak.phoneScore || 0) - 0.30)
+    }
+
+    if (topPhone && topPhone.score >= 0.20) {
+      console.log(`[useProctoring] 📱 Phone candidate: score=${topPhone.score.toFixed(2)}, frames=${streak.phone}, accum=${streak.phoneScore.toFixed(2)}, threshold=${PHONE_ALERT_CONFIDENCE}`)
+    }
+
+    const isPhoneViolating = streak.phone >= PHONE_CONSECUTIVE_FRAMES && streak.phoneScore >= 0.70
+    if (isPhoneViolating && (now - lastPhoneAlertTimeRef.current >= PHONE_COOLDOWN_MS)) {
+      raiseViolation('phone', 'Mobile phone detected in frame')
+      lastPhoneAlertTimeRef.current = now
+      streak.phoneScore = 0.40
+      streak.phone = 1
+    }
+
+    const isPhoneActive = isPhoneConfident || isPhoneViolating || now < phoneStickyUntilRef.current
+
+    // 2. Face detection / multi-face detection
     const faceVisible = faceCount > 0
 
+    // Filter secondary faces: must have significant width (at least 14% of frame and 45% of candidate face)
     const validSecondaryFaces = (secondaryFaceWidths || []).filter((w) => {
-      const isSignificantWidth = w >= 0.10
-      const isSignificantRatio = primaryFaceWidth ? (w / primaryFaceWidth) >= 0.35 : true
+      const isSignificantWidth = w >= 0.14
+      const isSignificantRatio = primaryFaceWidth ? (w / primaryFaceWidth) >= 0.45 : true
       return isSignificantWidth && isSignificantRatio
     })
 
-    const isMultiFace = validSecondaryFaces.length > 0 || (faceCount > 1 && validSecondaryFaces.length > 0)
+    // Strict multi-person guard:
+    // If a phone is actively detected or accumulating score, suppress multi-person violation
+    // to prevent false alarms from faces displayed on a phone screen.
+    const phonePresent = isPhoneActive || (streak.phoneScore > 0.30)
+    const isMultiFace = !phonePresent && validSecondaryFaces.length > 0
 
     streak.noFace = !faceVisible ? streak.noFace + 1 : 0
     if (streak.noFace >= NO_FACE_CONSECUTIVE_FRAMES) {
@@ -418,7 +453,12 @@ export function useProctoring({
       streak.noFace = 0
     }
 
-    streak.multiFace = isMultiFace ? streak.multiFace + 1 : 0
+    if (phonePresent) {
+      streak.multiFace = 0
+    } else {
+      streak.multiFace = isMultiFace ? streak.multiFace + 1 : 0
+    }
+
     if (streak.multiFace >= MULTI_FACE_CONSECUTIVE_FRAMES) {
       raiseViolation('multi_person', 'Multiple faces detected in frame')
       streak.multiFace = 0
@@ -435,32 +475,12 @@ export function useProctoring({
       streak.eyeAway = 0
     }
 
-    // 4. Mobile / phone detection (Instant sub-second detection)
-    const topPhone = phoneCandidates?.length > 0 ? phoneCandidates[0] : null
-    const isPhone = Boolean(topPhone && topPhone.score >= PHONE_ALERT_CONFIDENCE)
-
-    if (topPhone && topPhone.score >= 0.35) {
-      console.log(`[useProctoring] 📱 Object detected: ${topPhone.label || 'phone'} (score: ${topPhone.score.toFixed(2)}, threshold: ${PHONE_ALERT_CONFIDENCE}, streak: ${streak.phone})`)
-    }
-
-    const requiredFrames = PHONE_CONSECUTIVE_FRAMES
-
-    streak.phone = isPhone ? streak.phone + 1 : Math.max(0, streak.phone - 1)
-    if (streak.phone >= requiredFrames) {
-      const now = Date.now()
-      if (now - lastPhoneAlertTimeRef.current >= PHONE_COOLDOWN_MS) {
-        raiseViolation('phone', 'Mobile phone detected in frame')
-        lastPhoneAlertTimeRef.current = now
-      }
-      streak.phone = 0
-    }
-
     setState((s) => ({
       ...s,
       faceCount,
       faceVisible,
       multiFace: isMultiFace,
-      phoneDetected: isPhone,
+      phoneDetected: isPhoneActive,
       eyeContactLost,
       jawOpenScore,
     }))
@@ -470,9 +490,9 @@ export function useProctoring({
   useEffect(() => {
     if (!enabled) return
 
-    const worker = workerUrl
-      ? new Worker(workerUrl)
-      : new Worker('/proctoring.worker.js')
+    // Append cache-buster timestamp to ensure browser loads latest worker logic
+    const workerScript = workerUrl || `/proctoring.worker.js?v=${Date.now()}`
+    const worker = new Worker(workerScript)
 
     workerRef.current = worker
     worker.postMessage({ type: 'init' })

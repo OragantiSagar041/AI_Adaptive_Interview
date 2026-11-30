@@ -231,9 +231,7 @@ function recomputeFilteredCandidates(state) {
 
     const computedStatus = getComputedStatus(c)
     if (state.statusFilter !== 'all') {
-      if (state.statusFilter === 'pending') {
-        if (computedStatus !== 'pending' && computedStatus !== 'started') return false
-      } else if (computedStatus !== state.statusFilter) {
+      if (computedStatus !== state.statusFilter) {
         return false
       }
     }
