@@ -295,6 +295,7 @@ export default function VoiceInterviewPage() {
   // Screen recording & WebRTC
   const mediaRecorderRef = useRef(null)
   const mediaStreamRef = useRef(null)
+  const screenMimeTypeRef = useRef('video/webm')
   const recordedChunksRef = useRef([])
   const recordedBytesRef = useRef(0)
   const screenRecordingTruncatedRef = useRef(false)
@@ -307,6 +308,7 @@ export default function VoiceInterviewPage() {
   // Camera recording
   const cameraRecorderRef = useRef(null)
   const cameraStreamRef = useRef(null)
+  const cameraMimeTypeRef = useRef('video/webm')
   const cameraChunksRef = useRef([])
   const cameraBytesRef = useRef(0)
   const cameraRecordingTruncatedRef = useRef(false)
@@ -916,7 +918,7 @@ export default function VoiceInterviewPage() {
     })
   }, [])
 
-  const startVoiceRecorder = useCallback(({ stream, preferredTypes, chunksRef, bytesRef, truncatedRef, recorderRef, reset = true }) => {
+  const startVoiceRecorder = useCallback(({ stream, preferredTypes, chunksRef, bytesRef, truncatedRef, recorderRef, mimeTypeRef, reset = true }) => {
     if (reset) {
       chunksRef.current = []
       bytesRef.current = 0
@@ -928,6 +930,9 @@ export default function VoiceInterviewPage() {
       try { recorderRef.current.stop() } catch (_) { }
     }
     const mr = createVideoRecorder(stream, preferredTypes)
+    if (mimeTypeRef && (reset || !mimeTypeRef.current)) {
+      mimeTypeRef.current = mr.mimeType || 'video/webm'
+    }
     mr.ondataavailable = e => {
       if (e.data.size <= 0) return
       if (bytesRef.current + e.data.size > MAX_RECORDING_BYTES_PER_STREAM) {
@@ -938,6 +943,7 @@ export default function VoiceInterviewPage() {
       bytesRef.current += e.data.size
       chunksRef.current.push(e.data)
     }
+    mr.onerror = e => console.error('[VoiceRec] Recorder error:', e)
     mr.start(5000)
     recorderRef.current = mr
   }, [createVideoRecorder])
@@ -1009,6 +1015,7 @@ export default function VoiceInterviewPage() {
                 bytesRef: cameraBytesRef,
                 truncatedRef: cameraRecordingTruncatedRef,
                 recorderRef: cameraRecorderRef,
+                mimeTypeRef: cameraMimeTypeRef,
                 reset: false,
               })
             }
@@ -1088,8 +1095,12 @@ export default function VoiceInterviewPage() {
     let finalScreenStream = screenStream
     if (micStream && (micStream.getAudioTracks().length > 0 || screenStream.getAudioTracks().length > 0)) {
       try {
-        const ctx = new (window.AudioContext || window.webkitAudioContext)()
+        const AudioCtx = window.AudioContext || window.webkitAudioContext
+        const ctx = new AudioCtx()
         screenAudioCtxRef.current = ctx
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => { })
+        }
         const dest = ctx.createMediaStreamDestination()
         micStream.getAudioTracks().filter(t => t.readyState === 'live').forEach(t => {
           const src = ctx.createMediaStreamSource(new MediaStream([t]))
@@ -1109,16 +1120,19 @@ export default function VoiceInterviewPage() {
     mediaStreamRef.current = finalScreenStream
 
     if (shouldRecord) {
-      const hasAudio = finalScreenStream.getAudioTracks().length > 0
       startVoiceRecorder({
         stream: finalScreenStream,
-        preferredTypes: hasAudio
-          ? ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
-          : ['video/webm;codecs=vp8', 'video/webm', 'video/mp4'],
+        preferredTypes: [
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp8',
+          'video/webm',
+          'video/mp4',
+        ],
         chunksRef: recordedChunksRef,
         bytesRef: recordedBytesRef,
         truncatedRef: screenRecordingTruncatedRef,
         recorderRef: mediaRecorderRef,
+        mimeTypeRef: screenMimeTypeRef,
         reset: resetRecording,
       })
     }
@@ -1174,6 +1188,7 @@ export default function VoiceInterviewPage() {
             bytesRef: cameraBytesRef,
             truncatedRef: cameraRecordingTruncatedRef,
             recorderRef: cameraRecorderRef,
+            mimeTypeRef: cameraMimeTypeRef,
             reset: true,
           })
         }
@@ -1248,85 +1263,86 @@ export default function VoiceInterviewPage() {
       t.stop()
     })
 
-    const uploadRecording = (chunksRef, bytesRef, type, truncated, progressOffset = 0, progressWeight = 50) => {
-      return new Promise((resolve, reject) => {
-        if (!chunksRef.current || !chunksRef.current.length) {
-          setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
-          return resolve()
-        }
-        const blob = new Blob(chunksRef.current, { type: 'video/webm' })
-        if (blob.size < 1000) {
-          setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
-          return resolve()
-        }
+    const uploadRecording = async (chunksRef, bytesRef, type, truncated, recordedMime, progressOffset = 0, progressWeight = 50) => {
+      if (!chunksRef.current.length) {
+        console.log(`[VoiceRec] No chunks for ${type}, skipping upload.`)
+        setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
+        return
+      }
+      const cleanMime = (recordedMime || 'video/webm').split(';')[0].trim() || 'video/webm'
+      const ext = cleanMime.includes('mp4') ? 'mp4' : 'webm'
+      const blob = new Blob(chunksRef.current, { type: cleanMime })
+      if (blob.size < 1000) {
+        console.warn(`[VoiceRec] ${type} blob too small (${blob.size} bytes), skipping upload.`)
+        setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
+        return
+      }
 
-        const fd = new FormData()
-        fd.append('interview_id', iid)
-        fd.append('link_id', linkId || '')
-        fd.append('recording_type', type)
-        fd.append('recording_upload_id', `${recordingUploadSessionId}-${type}`)
-        fd.append('recording_truncated', String(truncated))
-        fd.append('file', blob, `${type}_recording.webm`)
+      console.log(`[VoiceRec] Uploading ${type} | interview_id=${iid} link_id=${linkId} size=${blob.size} mime=${cleanMime}`)
 
-        const doUpload = (attempt = 0) => {
-          setUploadStatusText(`Securing ${type === 'camera' ? 'camera' : 'screen'} recording (attempt ${attempt + 1}/3)...`)
-          const xhr = new XMLHttpRequest()
-          const uploadBase = (API_BASE_URL || '').replace(/\/+$/, '')
-          const uploadUrl = `${uploadBase}/upload-full-recording`
-          xhr.open('POST', uploadUrl, true)
-          xhr.timeout = 5 * 60 * 1000 // 5 minutes
+      let lastError
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await new Promise((resolve, reject) => {
+            setUploadStatusText(`Securing ${type === 'camera' ? 'camera' : 'screen'} recording (attempt ${attempt + 1}/3)...`)
+            const fd = new FormData()
+            fd.append('interview_id', iid)
+            fd.append('link_id', linkId || '')
+            fd.append('recording_type', type)
+            fd.append('recording_upload_id', `${recordingUploadSessionId}-${type}`)
+            fd.append('recording_truncated', String(truncated))
+            fd.append('file', blob, `${type}_recording.${ext}`)
 
-          const token = getCandidateSessionToken()
-          if (token) {
-            xhr.setRequestHeader('Authorization', `Bearer ${token}`)
-          }
+            const xhr = new XMLHttpRequest()
+            const uploadBase = (API_BASE_URL || '').replace(/\/+$/, '')
+            const uploadUrl = `${uploadBase}/upload-full-recording`
+            xhr.open('POST', uploadUrl, true)
+            xhr.timeout = 5 * 60 * 1000
 
-          xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable && e.total > 0) {
-              const fraction = e.loaded / e.total
-              const totalPct = Math.round(progressOffset + fraction * progressWeight)
-              setUploadProgress(Math.min(95, Math.max(5, totalPct)))
+            const token = getCandidateSessionToken()
+            if (token) {
+              xhr.setRequestHeader('Authorization', `Bearer ${token}`)
             }
-          }
 
-          xhr.onload = () => {
-            if (xhr.status >= 200 && xhr.status < 300) {
-              chunksRef.current = []
-              bytesRef.current = 0
-              setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
-              resolve()
-            } else {
-              if (attempt < 2) {
-                setTimeout(() => doUpload(attempt + 1), 1000 * (attempt + 1))
-              } else {
-                reject(new Error(`Upload of ${type} failed with HTTP ${xhr.status}: ${xhr.responseText}`))
+            xhr.upload.onprogress = (e) => {
+              if (e.lengthComputable && e.total > 0) {
+                const fraction = e.loaded / e.total
+                const totalPct = Math.round(progressOffset + fraction * progressWeight)
+                setUploadProgress(Math.min(95, Math.max(5, totalPct)))
               }
             }
-          }
 
-          xhr.onerror = () => {
-            if (attempt < 2) {
-              setTimeout(() => doUpload(attempt + 1), 1000 * (attempt + 1))
-            } else {
-              reject(new Error(`Network error during ${type} recording upload`))
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                let respJson = {}
+                try { respJson = JSON.parse(xhr.responseText || '{}') } catch (_) { }
+                console.log(`[VoiceRec] ${type} upload success | interview_id=${iid} storage=${respJson.storage || 'unknown'}`)
+                chunksRef.current = []
+                bytesRef.current = 0
+                setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
+                resolve()
+              } else {
+                reject(new Error(`HTTP ${xhr.status}: ${xhr.responseText || ''}`))
+              }
             }
-          }
 
-          xhr.ontimeout = () => {
-            if (attempt < 2) {
-              setTimeout(() => doUpload(attempt + 1), 1000 * (attempt + 1))
-            } else {
-              reject(new Error(`Upload timeout for ${type} recording`))
-            }
+            xhr.onerror = () => reject(new Error(`Network error during ${type} recording upload`))
+            xhr.ontimeout = () => reject(new Error(`Upload timeout for ${type} recording`))
+            xhr.send(fd)
+          })
+          return
+        } catch (error) {
+          lastError = error
+          console.warn(`[VoiceRec] ${type} upload attempt ${attempt + 1}/3 failed | interview_id=${iid} error=${error?.message || error}`)
+          if (attempt < 2) {
+            await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)))
           }
-
-          xhr.send(fd)
         }
-
-        doUpload(0)
-      })
+      }
+      throw lastError
     }
 
+    const failures = []
     try {
       setUploadStatusText("Securing camera recording...")
       await uploadRecording(
@@ -1334,23 +1350,45 @@ export default function VoiceInterviewPage() {
         cameraBytesRef,
         'camera',
         cameraRecordingTruncatedRef.current,
+        cameraMimeTypeRef.current,
         5,
-        45
+        45,
       )
+    } catch (camErr) {
+      console.error('[VoiceRec] Camera recording upload failed after retries:', camErr)
+      failures.push({ type: 'camera', error: camErr?.message || String(camErr) })
+    }
+
+    try {
       setUploadStatusText("Securing screen recording...")
       await uploadRecording(
         recordedChunksRef,
         recordedBytesRef,
         'screen',
         screenRecordingTruncatedRef.current,
+        screenMimeTypeRef.current,
         50,
-        45
+        45,
       )
-      setUploadProgress(95)
-      setUploadStatusText("Recordings secured. Finalizing session...")
-    } catch (error) {
-      console.warn('Interview recording upload failed after retries:', error)
-      throw error
+    } catch (scrErr) {
+      console.error('[VoiceRec] Screen recording upload failed after retries:', scrErr)
+      failures.push({ type: 'screen', error: scrErr?.message || String(scrErr) })
+    }
+
+    if (failures.length > 0) {
+      for (const f of failures) {
+        await candidateFetch(`${API_BASE_URL}/recording-upload-failure`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            interview_id: iid,
+            link_id: linkId,
+            recording_type: f.type,
+            error: String(f.error || 'Upload failed').slice(0, 500),
+          }),
+        }).catch(() => { })
+      }
+      throw new Error(failures.map(f => `${f.type}: ${f.error}`).join('; '))
     }
   }, [linkId, recordingUploadSessionId])
 

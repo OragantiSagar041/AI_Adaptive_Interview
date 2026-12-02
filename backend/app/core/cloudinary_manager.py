@@ -10,7 +10,7 @@ class CloudinaryManager:
         self._all_accounts = []
         self._disabled_accounts = set()
         self.current_index = 0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._load_accounts()
         self._sync_global_config()
 
@@ -65,7 +65,7 @@ class CloudinaryManager:
         with self.lock:
             self._disabled_accounts.add(cloud_name)
             logger.error(f"Marked Cloudinary account {cloud_name} as disabled. Reason: {reason}")
-            self._sync_global_config()
+        self._sync_global_config()
 
     def get_all_accounts(self):
         with self.lock:

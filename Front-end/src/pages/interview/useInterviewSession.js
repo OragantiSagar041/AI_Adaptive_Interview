@@ -2469,7 +2469,7 @@ export const useInterviewSession = (sessionId, interviewType, startRoundTwo) => 
         recorder.onstop = finish
         try { recorder.requestData() } catch (e) { console.warn(`[REC_TRACE] ${name} requestData warn:`, e) }
         try { recorder.stop() } catch (e) { console.warn(`[REC_TRACE] ${name} stop warn:`, e); finish() }
-        setTimeout(finish, 400) // Fallback timeout if onstop event doesn't fire
+        setTimeout(finish, 4000) // Fallback timeout if onstop event doesn't fire on long recordings
       })
     }
 
@@ -2513,71 +2513,101 @@ export const useInterviewSession = (sessionId, interviewType, startRoundTwo) => 
       setUploadPercentage(10)
       setShowSkipButton(true)
 
-      const uploadPromise = (chunks, type) => {
-        return new Promise((resolve, reject) => {
-          if (!chunks || chunks.length === 0) {
-            console.log(`[REC_TRACE] No chunks for ${type}, skipping upload.`)
-            return resolve()
-          }
-          const mime = recordedMimeTypeRef.current || 'video/webm'
-          const cleanMime = mime.split(';')[0].trim() || 'video/webm'
-          const ext = cleanMime.includes('mp4') ? 'mp4' : 'webm'
-          const blob = new Blob(chunks, { type: cleanMime })
-          console.log(`[REC_TRACE] Assembled ${type} Blob. Size: ${blob.size} bytes, Type: ${cleanMime}, File: interview_${type}.${ext}`)
+      const uploadBase = (api.defaults.baseURL || '').replace(/\/+$/, '')
+      const uploadUrl = `${uploadBase}/upload-full-recording`
+      const uploadSessionId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`
 
+      const uploadSingleAttempt = (chunks, type, cleanMime, ext, blob, iid, uploadId) => {
+        return new Promise((resolve, reject) => {
           const formData = new FormData()
-          const iid = interviewIdRef.current || sessionDetail?.interview_id || sessionId || ''
           formData.append('file', blob, `interview_${type}.${ext}`)
           formData.append('interview_id', iid)
           formData.append('recording_type', type)
           formData.append('link_id', sessionId || '')
+          formData.append('recording_upload_id', uploadId)
 
           const xhr = new XMLHttpRequest()
-          const uploadBase = (api.defaults.baseURL || '').replace(/\/+$/, '')
-          const uploadUrl = `${uploadBase}/upload-full-recording`
           console.log(`[REC_TRACE] Initiating XHR POST ${uploadUrl} for ${type} (interview_id: ${iid}, link_id: ${sessionId})`)
           xhr.open('POST', uploadUrl, true)
-          const token = getCandidateSessionToken()
+          xhr.timeout = 5 * 60 * 1000
+          const token = monitoringTokenRef.current || monitoringToken || getCandidateSessionToken()
           if (token) {
             xhr.setRequestHeader('Authorization', `Bearer ${token}`)
-            console.log(`[REC_TRACE] Attached Bearer token for ${type} upload.`)
           } else {
             console.warn(`[REC_TRACE] No candidate session token found for ${type} upload!`)
           }
 
           xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
-              const base = type === 'camera' ? 10 : 50;
-              const weight = 40;
-              const percent = Math.floor(base + (e.loaded / e.total) * weight);
-              console.log(`[REC_TRACE] Upload progress (${type}): ${percent}% (${e.loaded}/${e.total} bytes)`);
-              setUploadPercentage(Math.min(92, percent));
+            if (e.lengthComputable && e.total > 0) {
+              const hasBoth = cameraChunksCount > 0 && screenChunksCount > 0
+              const base = hasBoth ? (type === 'camera' ? 10 : 50) : 10
+              const weight = hasBoth ? 40 : 82
+              const percent = Math.floor(base + (e.loaded / e.total) * weight)
+              setUploadPercentage(Math.min(92, percent))
             }
           }
 
           xhr.onload = () => {
-            console.log(`[REC_TRACE] XHR response (${type}): status = ${xhr.status}, body = ${xhr.responseText}`)
-            if (xhr.status === 200) {
-              console.log(`[REC_TRACE] ${type} upload successful.`)
-              resolve()
+            if (xhr.status >= 200 && xhr.status < 300) {
+              let parsed = {}
+              try { parsed = JSON.parse(xhr.responseText || '{}') } catch (_) { }
+              console.log(`[REC_TRACE] ${type} upload complete | interview_id=${iid} link_id=${sessionId} size=${blob.size} mime=${cleanMime} status=${xhr.status} storage=${parsed.storage || 'unknown'}`)
+              resolve(parsed)
             } else {
-              console.error(`[REC_TRACE] ${type} upload HTTP failure: status ${xhr.status}, text: ${xhr.responseText}`)
-              reject(new Error(`Upload failed with status ${xhr.status}: ${xhr.responseText}`))
+              reject(new Error(`HTTP ${xhr.status}: ${xhr.responseText || 'Upload failed'}`))
             }
           }
-          xhr.onerror = (e) => {
-            console.error(`[REC_TRACE] ${type} upload network error:`, e)
-            reject(new Error("Network error during recording upload"))
-          }
+          xhr.ontimeout = () => reject(new Error('Upload timed out after 5 minutes'))
+          xhr.onerror = () => reject(new Error('Network error during recording upload'))
           xhr.send(formData)
         })
       }
 
-      // Keep track of the upload promise to await it later
-      uploadPromiseChain = Promise.all([
-        uploadPromise(cameraChunksRef.current, 'camera'),
-        uploadPromise(screenChunksRef.current, 'screen')
-      ]).catch(err => console.error("Background upload failed:", err))
+      const uploadWithRetries = async (chunks, type) => {
+        if (!chunks || chunks.length === 0) {
+          console.log(`[REC_TRACE] No chunks for ${type}, skipping upload.`)
+          return
+        }
+        const mime = recordedMimeTypeRef.current || 'video/webm'
+        const cleanMime = mime.split(';')[0].trim() || 'video/webm'
+        const ext = cleanMime.includes('mp4') ? 'mp4' : 'webm'
+        const blob = new Blob(chunks, { type: cleanMime })
+        if (blob.size < 1000) {
+          console.warn(`[REC_TRACE] ${type} recording blob too small (${blob.size} bytes), skipping upload.`)
+          return
+        }
+        const iid = interviewIdRef.current || sessionDetail?.interview_id || sessionId || ''
+        const uploadId = `${uploadSessionId}-${type}`.slice(0, 100)
+        console.log(`[REC_TRACE] Starting ${type} upload | interview_id=${iid} link_id=${sessionId} size=${blob.size} mime=${cleanMime} url=${uploadUrl}`)
+
+        let lastError = null
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await uploadSingleAttempt(chunks, type, cleanMime, ext, blob, iid, uploadId)
+            return
+          } catch (err) {
+            lastError = err
+            console.warn(`[REC_TRACE] ${type} upload attempt ${attempt + 1}/3 failed | interview_id=${iid} error=${err?.message || err}`)
+            if (attempt < 2) {
+              await new Promise(r => setTimeout(r, 800 * (attempt + 1)))
+            }
+          }
+        }
+        console.error(`[REC_TRACE] ${type} upload failed after 3 attempts | interview_id=${iid} error=${lastError?.message}`)
+        const failTok = monitoringTokenRef.current || monitoringToken || getCandidateSessionToken()
+        api.post('/recording-upload-failure', {
+          interview_id: iid,
+          link_id: sessionId || '',
+          recording_type: type,
+          error: String(lastError?.message || 'Upload failed after retries').slice(0, 500),
+        }, failTok ? { headers: { Authorization: `Bearer ${failTok}` } } : undefined).catch(() => { })
+      }
+
+      // Upload camera & screen sequentially & independently so neither starves bandwidth or blocks the other
+      uploadPromiseChain = (async () => {
+        await uploadWithRetries(cameraChunksRef.current, 'camera')
+        await uploadWithRetries(screenChunksRef.current, 'screen')
+      })()
     }
 
     try {
