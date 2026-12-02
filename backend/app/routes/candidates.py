@@ -2245,7 +2245,8 @@ def get_all_sessions(
         "link_id": 1, "candidate_id": 1, "candidate_name": 1, "candidate_email": 1, "status": 1, 
         "created_at": 1, "expires_at": 1, "interview_duration": 1, "interview_id": 1, 
         "avg_score": 1, "overall_recommendation": 1, "decision": 1, 
-        "recording_path": 1, "record_video": 1, "is_deactivated": 1,
+        "recording_path": 1, "screen_recording_path": 1, "recording_url": 1, "screen_recording_url": 1,
+        "record_video": 1, "is_deactivated": 1,
         "interview_format": 1, "interview_mode": 1, "interview_type": 1, "interview_title": 1,
         "external_meeting_url": 1, "external_call_mode": 1
     }

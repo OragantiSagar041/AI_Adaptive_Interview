@@ -1295,6 +1295,17 @@ def upload_full_recording(
     if recording_type not in {"camera", "screen"}:
         raise HTTPException(status_code=422, detail="Recording type must be camera or screen")
     path_key = "recording_path" if recording_type == "camera" else "screen_recording_path"
+    session_meta = interview_sessions_collection.find_one(
+        {"link_id": link_id},
+        {
+            "candidate_id": 1,
+            path_key: 1,
+            f"{path_key}_upload_id": 1,
+            f"{path_key}_truncated": 1,
+            f"{path_key}_cloudinary_public_id": 1,
+        },
+    ) or {}
+    candidate_id = session_meta.get("candidate_id") or ""
     existing_interview = interviews_collection.find_one(
         {"id": interview_id},
         {path_key: 1, f"{path_key}_cloudinary_public_id": 1},
@@ -1302,15 +1313,15 @@ def upload_full_recording(
     previous_public_ids = {
         value
         for value in (
-            session.get(f"{path_key}_cloudinary_public_id"),
+            session_meta.get(f"{path_key}_cloudinary_public_id"),
             existing_interview.get(f"{path_key}_cloudinary_public_id"),
         )
         if value
     }
     previous_local_paths = {
         value
-        for value in (session.get(path_key), existing_interview.get(path_key))
-        if value and not str(value).startswith("cloudinary-authenticated://")
+        for value in (session_meta.get(path_key), existing_interview.get(path_key))
+        if value and not str(value).startswith(("cloudinary-authenticated://", "http://", "https://"))
     }
     if recording_upload_id:
         recording_upload_id = recording_upload_id.strip()
@@ -1320,13 +1331,17 @@ def upload_full_recording(
         ):
             raise HTTPException(status_code=422, detail="Invalid recording upload ID")
         if (
-            session.get(f"{path_key}_upload_id") == recording_upload_id
-            and session.get(path_key)
+            session_meta.get(f"{path_key}_upload_id") == recording_upload_id
+            and session_meta.get(path_key)
         ):
+            logger.info(
+                f"[RecordingUpload] Idempotent hit | interview_id={interview_id} "
+                f"candidate_id={candidate_id} type={recording_type} upload_id={recording_upload_id}"
+            )
             return {
                 "status": "success",
                 "idempotent": True,
-                "recording_truncated": bool(session.get(f"{path_key}_truncated")),
+                "recording_truncated": bool(session_meta.get(f"{path_key}_truncated")),
                 "saved_to_session": True,
             }
     content_type = (file.content_type or "").lower().split(";")[0].strip()
@@ -1341,9 +1356,10 @@ def upload_full_recording(
         recordings_dir = os.path.join(UPLOAD_FOLDER, "recordings")
         os.makedirs(recordings_dir, exist_ok=True)
         
-        # Generate filename
+        # Generate filename matching incoming media format
         prefix = "camera" if recording_type == "camera" else "screen"
-        filename = f"{uuid.uuid4().hex}_{prefix}_recording.webm"
+        ext = "mp4" if content_type == "video/mp4" else "webm"
+        filename = f"{uuid.uuid4().hex}_{prefix}_recording.{ext}"
         file_path = os.path.join(recordings_dir, filename)
         
         # Save file locally first since it can be large
@@ -1362,82 +1378,121 @@ def upload_full_recording(
                 if os.path.exists(file_path):
                     os.remove(file_path)
                 raise
+
+        logger.info(
+            f"[RecordingUpload] Received recording | interview_id={interview_id} "
+            f"candidate_id={candidate_id} type={recording_type} size={bytes_written} "
+            f"mime={content_type} truncated={bool(recording_truncated)}"
+        )
             
-        # Upload to Cloudinary using round-robin rotation
+        # Upload to Cloudinary using thread-safe per-account credentials & failover
         cloudinary_public_id = None
         normalized_path = None
+        cloudinary_cloud_used = None
+        cloudinary_error_msg = None
         
         try:
+            import time as _time
             from app.core.cloudinary_manager import cloudinary_manager
             
             accounts = cloudinary_manager.get_all_accounts()
             if accounts:
                 last_error = None
                 for account in cloudinary_manager.get_next_accounts_generator():
-                    try:
-                        cloud_name = account.get("cloud_name")
-                        api_key = account.get("api_key")
-                        api_secret = account.get("api_secret")
-                        
-                        if not all([cloud_name, api_key, api_secret]):
-                            continue
-                            
-                        import cloudinary
-                        import cloudinary.uploader
-                        
-                        # Temporarily update config and also pass credentials explicitly in upload_kwargs for complete thread-safety
-                        cloudinary.config(
-                            cloud_name=cloud_name,
-                            api_key=api_key,
-                            api_secret=api_secret,
-                            secure=True
-                        )
-                        
-                        upload_kwargs = {
-                            "resource_type": "video",
-                            "folder": "hireiq_interview_recordings",
-                            "cloud_name": cloud_name,
-                            "api_key": api_key,
-                            "api_secret": api_secret
-                        }
-                        
-                        upload_result = cloudinary.uploader.upload_large(
-                            file_path,
-                            **upload_kwargs
-                        )
-                        
-                        cloudinary_public_id = upload_result.get("public_id")
-                        if not cloudinary_public_id:
-                            raise ValueError(f"Cloudinary returned empty public_id: {upload_result}")
-                        
-                        # Store direct secure HTTPS URL from Cloudinary if available; fallback to signed protocol
-                        secure_url = upload_result.get("secure_url")
-                        normalized_path = secure_url or f"cloudinary-authenticated://{cloudinary_public_id}?cloud_name={cloud_name}&api_key={api_key}&api_secret={api_secret}"
-                        
-                        # Clean up local file only after successful upload
-                        if os.path.exists(file_path):
-                            os.remove(file_path)
-                        last_error = None
-                        break  # Success, exit the retry loop
-                        
-                    except Exception as cloud_e:
-                        err_str = str(cloud_e).lower()
-                        logger.warning(f"Cloudinary upload failed for key {account.get('api_key')}: {cloud_e}")
-                        if "disabled customer" in err_str or "unauthorized" in err_str:
-                            cloudinary_manager.mark_account_disabled(account.get("cloud_name"), str(cloud_e))
-                        last_error = cloud_e
-                        continue  # Try the next account
+                    cloud_name = account.get("cloud_name")
+                    api_key = account.get("api_key")
+                    api_secret = account.get("api_secret")
+                    if not all([cloud_name, api_key, api_secret]):
+                        continue
+
+                    upload_kwargs = {
+                        "resource_type": "video",
+                        "folder": "hireiq_interview_recordings",
+                        "cloud_name": cloud_name,
+                        "api_key": api_key,
+                        "api_secret": api_secret,
+                        "timeout": 180,
+                    }
+
+                    # Retry transient network errors once on the same account before failing over
+                    for cloud_attempt in range(2):
+                        try:
+                            import cloudinary.uploader
+                            if bytes_written <= 20 * 1024 * 1024:
+                                upload_result = cloudinary.uploader.upload(
+                                    file_path,
+                                    **upload_kwargs
+                                )
+                            else:
+                                upload_result = cloudinary.uploader.upload_large(
+                                    file_path,
+                                    chunk_size=20 * 1024 * 1024,
+                                    **upload_kwargs
+                                )
+
+                            cloudinary_public_id = upload_result.get("public_id")
+                            if not cloudinary_public_id:
+                                raise ValueError(f"Cloudinary returned empty public_id: {upload_result}")
+
+                            secure_url = upload_result.get("secure_url")
+                            normalized_path = secure_url or f"cloudinary-authenticated://{cloudinary_public_id}?cloud_name={cloud_name}"
+                            cloudinary_cloud_used = cloud_name
+
+                            logger.info(
+                                f"[RecordingUpload] Cloudinary upload success | interview_id={interview_id} "
+                                f"candidate_id={candidate_id} type={recording_type} size={bytes_written} "
+                                f"mime={content_type} cloud={cloud_name} url={normalized_path}"
+                            )
+
+                            # Clean up local file only after successful upload
+                            if os.path.exists(file_path):
+                                os.remove(file_path)
+                            last_error = None
+                            break
+                        except Exception as cloud_e:
+                            err_str = str(cloud_e).lower()
+                            last_error = cloud_e
+                            logger.warning(
+                                f"[RecordingUpload] Cloudinary attempt {cloud_attempt + 1}/2 failed | "
+                                f"interview_id={interview_id} candidate_id={candidate_id} type={recording_type} "
+                                f"cloud={cloud_name} error={cloud_e}"
+                            )
+                            is_permanent = any(
+                                kw in err_str
+                                for kw in ("disabled customer", "unauthorized", "quota", "invalid api", "disabled")
+                            )
+                            if is_permanent:
+                                cloudinary_manager.mark_account_disabled(cloud_name, str(cloud_e))
+                                break
+                            if cloud_attempt == 0:
+                                _time.sleep(0.8)
+
+                    if cloudinary_public_id:
+                        break
                         
                 if not cloudinary_public_id and last_error:
-                    logger.warning(f"All Cloudinary uploads exhausted. Falling back to local storage: {last_error}")
+                    cloudinary_error_msg = str(last_error)
+                    logger.warning(
+                        f"[RecordingUpload] All Cloudinary accounts exhausted, using local fallback | "
+                        f"interview_id={interview_id} candidate_id={candidate_id} type={recording_type} "
+                        f"size={bytes_written} error={cloudinary_error_msg}"
+                    )
                     normalized_path = file_path.replace("\\", "/")
                     cloudinary_public_id = None
             else:
                 # No Cloudinary accounts configured (local dev): Save local file path directly
+                logger.info(
+                    f"[RecordingUpload] No Cloudinary accounts configured, saved locally | "
+                    f"interview_id={interview_id} candidate_id={candidate_id} type={recording_type}"
+                )
                 normalized_path = file_path.replace("\\", "/")
                 cloudinary_public_id = None
         except Exception as cloud_e:
-            logger.exception(f"All Cloudinary upload attempts failed: {cloud_e}")
+            cloudinary_error_msg = str(cloud_e)
+            logger.exception(
+                f"[RecordingUpload] Cloudinary upload failed unexpectedly, using local fallback | "
+                f"interview_id={interview_id} candidate_id={candidate_id} type={recording_type} error={cloud_e}"
+            )
             # Fall back to local storage instead of deleting the file
             normalized_path = file_path.replace("\\", "/")
             cloudinary_public_id = None
@@ -1457,6 +1512,8 @@ def upload_full_recording(
             f"{path_key}_truncated": bool(recording_truncated),
             f"{path_key}_upload_status": "complete",
         }
+        if cloudinary_error_msg and not cloudinary_public_id:
+            update_data[f"{path_key}_cloudinary_error"] = cloudinary_error_msg
         if recording_upload_id:
             update_data[f"{path_key}_upload_id"] = recording_upload_id
         if cloudinary_public_id:
@@ -1478,12 +1535,22 @@ def upload_full_recording(
 
         if interview_update.matched_count == 0 and session_update.matched_count == 0:
             if cloudinary_public_id:
-                cloudinary.uploader.destroy(
-                    cloudinary_public_id,
-                    resource_type="video",
-                    type="authenticated",
-                    invalidate=True,
-                )
+                try:
+                    from app.core.cloudinary_manager import cloudinary_manager
+                    for acc in cloudinary_manager.get_all_accounts():
+                        if cloudinary_cloud_used and acc.get("cloud_name") != cloudinary_cloud_used:
+                            continue
+                        cloudinary.uploader.destroy(
+                            cloudinary_public_id,
+                            resource_type="video",
+                            invalidate=True,
+                            cloud_name=acc.get("cloud_name"),
+                            api_key=acc.get("api_key"),
+                            api_secret=acc.get("api_secret"),
+                        )
+                        break
+                except Exception:
+                    logger.exception("Failed to destroy orphan Cloudinary recording")
             elif normalized_path and os.path.exists(normalized_path):
                 os.remove(normalized_path)
             raise HTTPException(status_code=404, detail="Interview record no longer exists")
@@ -1492,12 +1559,23 @@ def upload_full_recording(
             if previous_public_id == cloudinary_public_id:
                 continue
             try:
-                cloudinary.uploader.destroy(
-                    previous_public_id,
-                    resource_type="video",
-                    type="authenticated",
-                    invalidate=True,
-                )
+                from app.core.cloudinary_manager import cloudinary_manager
+                for acc in cloudinary_manager.get_all_accounts():
+                    for delivery_type in ("upload", "authenticated"):
+                        try:
+                            res = cloudinary.uploader.destroy(
+                                previous_public_id,
+                                resource_type="video",
+                                type=delivery_type,
+                                invalidate=True,
+                                cloud_name=acc.get("cloud_name"),
+                                api_key=acc.get("api_key"),
+                                api_secret=acc.get("api_secret"),
+                            )
+                            if res and res.get("result") == "ok":
+                                break
+                        except Exception:
+                            continue
             except Exception:
                 logger.exception("Failed to delete a superseded private recording")
         recordings_root = os.path.abspath(recordings_dir)
@@ -1521,6 +1599,7 @@ def upload_full_recording(
 
         return {
             "status": "success",
+            "storage": "cloudinary" if cloudinary_public_id else "local",
             "recording_truncated": bool(recording_truncated),
             "saved_to_interviews": interview_update.matched_count > 0,
             "saved_to_session": session_update.matched_count > 0
@@ -1588,6 +1667,8 @@ def stream_local_recording(filename: str):
 class RecordingUploadFailure(BaseModel):
     interview_id: str
     link_id: Optional[str] = None
+    recording_type: Optional[str] = None
+    error: Optional[str] = None
 
 
 @router.post("/recording-upload-failure")
@@ -1603,14 +1684,23 @@ def record_recording_upload_failure(
         allow_completed=True,
         allow_terminated=True,
     )
+    logger.warning(
+        f"[RecordingUpload] Client reported upload failure | interview_id={data.interview_id} "
+        f"link_id={session.get('link_id')} type={data.recording_type or 'unknown'} "
+        f"error={data.error or 'unspecified'}"
+    )
+    update_fields = {
+        "recording_upload_status": "failed",
+        "recording_upload_failed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if data.recording_type in {"camera", "screen"}:
+        path_key = "recording_path" if data.recording_type == "camera" else "screen_recording_path"
+        update_fields[f"{path_key}_upload_status"] = "failed"
+    if data.error:
+        update_fields["recording_upload_error"] = str(data.error)[:500]
     interview_sessions_collection.update_one(
         {"_id": session["_id"]},
-        {
-            "$set": {
-                "recording_upload_status": "failed",
-                "recording_upload_failed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        },
+        {"$set": update_fields},
     )
     return {"status": "recorded"}
 

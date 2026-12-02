@@ -626,7 +626,7 @@ export const useInterviewMedia = ({
       recorder.onstop = finish
       try { recorder.requestData() } catch (e) { console.warn(`[REC_TRACE] ${name} requestData warn:`, e) }
       try { recorder.stop() } catch (e) { console.warn(`[REC_TRACE] ${name} stop warn:`, e); finish() }
-      setTimeout(finish, 400)
+      setTimeout(finish, 4000)
     })
   }
 
