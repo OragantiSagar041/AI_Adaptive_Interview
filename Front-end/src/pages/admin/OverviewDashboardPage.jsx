@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo, useCallback } from "react";
+import React, { Suspense, useEffect, useState, useMemo, useCallback } from "react";
 import axios from "axios";
 import { useSelector, useDispatch } from "react-redux";
 import { useNavigate, useOutletContext } from "react-router-dom";
@@ -52,7 +52,7 @@ import Card from "../../components/Card";
 import Button from "../../components/Button";
 import Badge from "../../components/Badge";
 import Input from "../../components/Input";
-import LiveMonitorStreamModal from "../../components/admin/modals/LiveMonitorStreamModal";
+const LiveMonitorStreamModal = React.lazy(() => import("../../components/admin/modals/LiveMonitorStreamModal"));
 
 const Progress = ({ value, className = "", ...props }) => (
   <div className={`overflow-hidden rounded-full bg-slate-200 ${className}`} {...props}>
@@ -969,15 +969,17 @@ export default function OverviewDashboardPage(props = {}) {
             }}
           />
         )}
-        {!handleOpenLiveStreamAction && (
-          <LiveMonitorStreamModal
-            isOpen={localLiveOpen}
-            onClose={() => {
-              setLocalLiveOpen(false);
-              setLocalLiveSession(null);
-            }}
-            session={localLiveSession}
-          />
+        {!handleOpenLiveStreamAction && localLiveOpen && (
+          <Suspense fallback={null}>
+            <LiveMonitorStreamModal
+              isOpen={localLiveOpen}
+              onClose={() => {
+                setLocalLiveOpen(false);
+                setLocalLiveSession(null);
+              }}
+              session={localLiveSession}
+            />
+          </Suspense>
         )}
       </main>
     </div>

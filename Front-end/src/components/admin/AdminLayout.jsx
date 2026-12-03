@@ -30,6 +30,7 @@ import ThemeToggle from '../ThemeToggle'
 import { useTheme } from '../../context/ThemeContext'
 import { getNotifications, markNotificationAsRead, markAllNotificationsAsRead } from '../../utils/api'
 import { setLiveResultsModalOpen } from '../../store/slices/interviewSlice'
+import { loadLiveSessions, updateLiveSnapshot } from '../../store/slices/dashboardSlice'
 import { updateAdminUser } from '../../store/slices/authSlice'
 import {
   SidebarProvider,
@@ -127,7 +128,9 @@ export default function AdminLayout({
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data)
-        if (data.type === 'profile_update') {
+        if (data.type === 'live_snapshot') {
+          dispatch(updateLiveSnapshot(data))
+        } else if (data.type === 'profile_update') {
           const currentAdminId = adminUser?.admin_id || adminUser?.id || adminUser?._id
           if (data.admin_id === currentAdminId) {
             const { admin_id, company_id, type, ...fieldsToUpdate } = data
@@ -145,6 +148,15 @@ export default function AdminLayout({
       ws.close()
     }
   }, [dispatch, token, API_BASE_URL, adminUser])
+
+  const needsLiveSessionsRefresh = useSelector(state => state.dashboard.needsLiveSessionsRefresh)
+  useEffect(() => {
+    if (!token || !needsLiveSessionsRefresh) return
+    const timer = setTimeout(() => {
+      dispatch(loadLiveSessions())
+    }, 800)
+    return () => clearTimeout(timer)
+  }, [dispatch, token, needsLiveSessionsRefresh])
 
   useEffect(() => {
     function handleClickOutside(event) {

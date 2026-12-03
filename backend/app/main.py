@@ -50,6 +50,7 @@ from app.routes.credits import router as credits_router
 from app.routes.demo import router as demo_router
 from app.routes.interview import router as interview_router
 from app.routes.jobs import router as jobs_router
+from app.routes.livekit_routes import router as livekit_router
 from app.routes.master import router as master_router
 from app.routes.master_admins import router as master_admins_router
 from app.routes.notes_superadmin2 import router as notes_superadmin2_router
@@ -368,6 +369,7 @@ _dual_prefix_routers = [
     demo_router,
     interview_router,
     jobs_router,
+    livekit_router,
     master_router,
     master_admins_router,
     notes_superadmin2_router,

@@ -145,6 +145,8 @@ export const useInterviewSession = (sessionId, interviewType, startRoundTwo) => 
     candidateNameRef,
     interviewLanguageRef,
     handleScreenShareStop: () => securityRef.current?.handleScreenShareStop(),
+    onScreenShareRestarted: () => securityRef.current?.setScreenShareWarning?.(false),
+    isSubmittingRef,
     formatCandidateName,
     setTranscriptionText,
     startOrRestartSpeechRecognition: () => startOrRestartSpeechRecognitionRef.current?.(),

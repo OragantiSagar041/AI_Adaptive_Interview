@@ -1,403 +1,251 @@
 import { useEffect, useRef } from 'react'
+import { ConnectionState, Room, RoomEvent, Track, VideoPresets } from 'livekit-client'
 import { API_BASE_URL } from '../apiConfig'
-import { getIceServers, initIceServers } from '../utils/webrtcConfig'
 
 /**
  * useCandidateWebRTC
  *
- * Manages the candidate-side WebRTC signaling channel.
+ * Candidate-side LiveKit SFU publisher + telemetry reporter.
+ * Connects once to the LiveKit room (room_name = canonical link_id) and publishes
+ * cloned local tracks so LiveKit lifecycle events (disconnect/reconnect/unpublish)
+ * can NEVER stop or turn off the candidate's main webcam, mic, or recorder tracks.
  *
- * Key fixes (v2):
- *  - Auto-reconnects the WebSocket when it drops (with exponential back-off)
- *  - Sends a "heartbeat" ping every 20 s so Render/Uvicorn won't kill the idle socket
- *  - Handles the race condition where the admin connects before the candidate's
- *    WS is fully open by flushing a queued answer once the socket re-opens
+ * Preserves live AudioContext RMS metering and telemetry reporting via
+ * LiveKit DataChannel + POST /api/webrtc/telemetry/{linkId}.
  */
-export default function useCandidateWebRTC(linkId, mediaStreamRef, telemetryData, monitoringToken, secondaryMediaStreamRef = null) {
-  const wsRef = useRef(null)
-  const pcsRef = useRef({})                         // adminId → RTCPeerConnection
-  const pendingIceCandidatesRef = useRef({})        // adminId → Array of RTCIceCandidateInit
+export default function useCandidateWebRTC(
+  linkId,
+  mediaStreamRef,
+  telemetryData,
+  monitoringToken,
+  secondaryMediaStreamRef = null,
+) {
+  const roomRef = useRef(null)
   const latestTelemetryRef = useRef(telemetryData)
+  const destroyedRef = useRef(false)
+  const publishedTracksRef = useRef({
+    camera: null, // { sourceTrack, mediaTrack, publication }
+    audio: null,
+    screen: null,
+  })
   const reconnectTimerRef = useRef(null)
-  const reconnectDelayRef = useRef(2000)            // starts at 2 s, doubles up to 30 s
-  const destroyedRef = useRef(false)                // set true on hook unmount → stop reconnecting
-  const heartbeatTimerRef = useRef(null)
+  const trackSyncInFlightRef = useRef(false)
 
   useEffect(() => {
     latestTelemetryRef.current = telemetryData
   }, [telemetryData])
 
-  // Broadcast streams update when camera or screen stream becomes ready so watching admins renegotiate
   useEffect(() => {
-    let lastTrackKey = ''
-    const notifyAdminsIfReady = () => {
-      const hasCam = mediaStreamRef.current?.getVideoTracks()?.some(t => t.readyState === 'live')
-      const hasScr = secondaryMediaStreamRef?.current?.getVideoTracks()?.some(t => t.readyState === 'live')
-      const trackKey = `${Boolean(hasCam)}_${Boolean(hasScr)}`
-
-      if ((hasCam || hasScr) && trackKey !== lastTrackKey) {
-        lastTrackKey = trackKey
-        console.log(`[CandidateWebRTC] Live video tracks confirmed (cam: ${Boolean(hasCam)}, scr: ${Boolean(hasScr)}) — notifying watching admins`)
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          try {
-            wsRef.current.send(JSON.stringify({ type: 'candidate_connected' }))
-          } catch (_) {}
-        }
-      } else if (!hasCam && !hasScr) {
-        lastTrackKey = ''
-      }
-    }
-
-    notifyAdminsIfReady()
-    const pollId = setInterval(notifyAdminsIfReady, 2500)
-    return () => clearInterval(pollId)
-  }, [])
-
-  // ─── WebSocket factory with auto-reconnect ──────────────────────────────────
-  useEffect(() => {
-    if (!linkId || !monitoringToken) return
+    if (!linkId || !monitoringToken) return undefined
     destroyedRef.current = false
 
-    function buildWsUrl() {
-      const candBaseUrl = API_BASE_URL.endsWith('/') ? API_BASE_URL.slice(0, -1) : API_BASE_URL
-      return (
-        candBaseUrl.replace(/^https/, 'wss').replace(/^http/, 'ws') +
-        `/ws/webrtc/candidate/${linkId}?token=${encodeURIComponent(monitoringToken)}`
-      )
-    }
+    const baseUrl = (API_BASE_URL || '').replace(/\/+$/, '')
 
-    function startHeartbeat(ws) {
-      clearInterval(heartbeatTimerRef.current)
-      heartbeatTimerRef.current = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          // Send a lightweight ping so the server-side idle timeout never fires
-          ws.send(JSON.stringify({ type: 'ping' }))
+    const unpublishSlot = async (room, slotName) => {
+      const current = publishedTracksRef.current[slotName]
+      if (!current) return
+      publishedTracksRef.current[slotName] = null
+      try {
+        if (room && room.state !== ConnectionState.Disconnected && current.mediaTrack) {
+          await room.localParticipant.unpublishTrack(current.mediaTrack, true)
         }
-      }, 15_000)
+      } catch (_) {
+        // Track or room may already be closed
+      }
+      // Clean up our internal clone only (never the parent's sourceTrack)
+      try {
+        if (current.mediaTrack && current.mediaTrack !== current.sourceTrack) {
+          current.mediaTrack.stop()
+        }
+      } catch (_) {}
     }
 
-    function connect() {
+    const syncTracks = async () => {
+      const room = roomRef.current
+      if (!room || room.state !== ConnectionState.Connected || destroyedRef.current) return
+      if (trackSyncInFlightRef.current) return
+      trackSyncInFlightRef.current = true
+
+      try {
+        const primaryStream = mediaStreamRef?.current || null
+        const secondaryStream = secondaryMediaStreamRef?.current || null
+
+        const desiredCamera =
+          primaryStream?.getVideoTracks()?.find((t) => t.readyState === 'live') || null
+        const desiredAudio =
+          secondaryStream?.getAudioTracks()?.find((t) => t.readyState === 'live') ||
+          primaryStream?.getAudioTracks()?.find((t) => t.readyState === 'live') ||
+          null
+        const rawScreen =
+          secondaryStream?.getVideoTracks()?.find((t) => t.readyState === 'live') || null
+        const desiredScreen =
+          rawScreen && rawScreen.id !== desiredCamera?.id ? rawScreen : null
+
+        // 1. Camera video (clone source track + Simulcast 720p high / 360p low)
+        const curCam = publishedTracksRef.current.camera
+        if (
+          curCam &&
+          (curCam.sourceTrack !== desiredCamera ||
+            curCam.sourceTrack.readyState !== 'live' ||
+            curCam.mediaTrack.readyState !== 'live')
+        ) {
+          await unpublishSlot(room, 'camera')
+        }
+        if (desiredCamera && !publishedTracksRef.current.camera) {
+          const camClone = desiredCamera.clone()
+          const pub = await room.localParticipant.publishTrack(camClone, {
+            name: 'camera',
+            source: Track.Source.Camera,
+            simulcast: true,
+            videoEncoding: {
+              maxBitrate: 900_000,
+              maxFramerate: 24,
+            },
+            videoSimulcastLayers: [VideoPresets.h360, VideoPresets.h180],
+          })
+          publishedTracksRef.current.camera = {
+            sourceTrack: desiredCamera,
+            mediaTrack: camClone,
+            publication: pub,
+          }
+        }
+
+        // 2. Microphone audio (clone source track)
+        const curAud = publishedTracksRef.current.audio
+        if (
+          curAud &&
+          (curAud.sourceTrack !== desiredAudio ||
+            curAud.sourceTrack.readyState !== 'live' ||
+            curAud.mediaTrack.readyState !== 'live')
+        ) {
+          await unpublishSlot(room, 'audio')
+        }
+        if (desiredAudio && !publishedTracksRef.current.audio) {
+          const audClone = desiredAudio.clone()
+          const pub = await room.localParticipant.publishTrack(audClone, {
+            name: 'microphone',
+            source: Track.Source.Microphone,
+          })
+          publishedTracksRef.current.audio = {
+            sourceTrack: desiredAudio,
+            mediaTrack: audClone,
+            publication: pub,
+          }
+        }
+
+        // 3. Screen share video (clone source track)
+        const curScr = publishedTracksRef.current.screen
+        if (
+          curScr &&
+          (curScr.sourceTrack !== desiredScreen ||
+            curScr.sourceTrack.readyState !== 'live' ||
+            curScr.mediaTrack.readyState !== 'live')
+        ) {
+          await unpublishSlot(room, 'screen')
+        }
+        if (desiredScreen && !publishedTracksRef.current.screen) {
+          const scrClone = desiredScreen.clone()
+          const pub = await room.localParticipant.publishTrack(scrClone, {
+            name: 'screen',
+            source: Track.Source.ScreenShare,
+            simulcast: false,
+            videoEncoding: {
+              maxBitrate: 1_200_000,
+              maxFramerate: 15,
+            },
+          })
+          publishedTracksRef.current.screen = {
+            sourceTrack: desiredScreen,
+            mediaTrack: scrClone,
+            publication: pub,
+          }
+        }
+      } catch (err) {
+        console.warn('[CandidateLiveKit] Track publish/sync error:', err)
+      } finally {
+        trackSyncInFlightRef.current = false
+      }
+    }
+
+    const connectRoom = async (attempt = 0) => {
       if (destroyedRef.current) return
+      try {
+        const res = await fetch(`${baseUrl}/api/livekit/token`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${monitoringToken}`,
+          },
+          body: JSON.stringify({ link_id: linkId, role: 'candidate' }),
+        })
+        if (!res.ok) {
+          throw new Error(`LiveKit token HTTP ${res.status}`)
+        }
+        const { token, url } = await res.json()
+        if (destroyedRef.current) return
 
-      const ws = new WebSocket(buildWsUrl())
-      wsRef.current = ws
-      console.log('[CandidateWebRTC] Connecting signaling socket...')
-
-      ws.onopen = () => {
-        console.log('[CandidateWebRTC] Signaling connected.')
-        reconnectDelayRef.current = 2000  // reset back-off on successful connect
-        startHeartbeat(ws)
-        try {
-          ws.send(JSON.stringify({ type: 'candidate_connected' }))
-        } catch (_) {}
-      }
-
-      ws.onerror = (e) => {
-        console.warn('[CandidateWebRTC] WS error:', e)
-      }
-
-      ws.onclose = (e) => {
-        console.log(`[CandidateWebRTC] WS closed (${e.code}). Reconnecting signaling...`)
-        clearInterval(heartbeatTimerRef.current)
-
-        // Only close peer connections if component is unmounted or if peer connection failed.
-        // In WebRTC, media continues flowing over peer connection even during transient signaling drops!
-        if (destroyedRef.current) {
-          Object.values(pcsRef.current).forEach(pc => {
-            try { pc.close() } catch (_) {}
-          })
-          pcsRef.current = {}
-          pendingIceCandidatesRef.current = {}
-        } else {
-          Object.entries(pcsRef.current).forEach(([admId, pc]) => {
-            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-              try { pc.close() } catch (_) {}
-              delete pcsRef.current[admId]
-              delete pendingIceCandidatesRef.current[admId]
-            }
-          })
+        if (roomRef.current) {
+          try {
+            await roomRef.current.disconnect(false)
+          } catch (_) {}
         }
 
+        const room = new Room({
+          adaptiveStream: true,
+          dynacast: true,
+          stopLocalTrackOnUnpublish: false,
+        })
+        roomRef.current = room
+
+        room.on(RoomEvent.Connected, () => {
+          console.log('[CandidateLiveKit] Connected to SFU room')
+          syncTracks()
+        })
+
+        room.on(RoomEvent.Reconnected, () => {
+          console.log('[CandidateLiveKit] Reconnected to SFU room')
+          syncTracks()
+        })
+
+        room.on(RoomEvent.Disconnected, () => {
+          Object.values(publishedTracksRef.current).forEach((entry) => {
+            try {
+              if (entry?.mediaTrack && entry.mediaTrack !== entry.sourceTrack) {
+                entry.mediaTrack.stop()
+              }
+            } catch (_) {}
+          })
+          publishedTracksRef.current = { camera: null, audio: null, screen: null }
+          if (!destroyedRef.current) {
+            const delay = Math.min(2000 * Math.pow(1.5, attempt), 15000)
+            clearTimeout(reconnectTimerRef.current)
+            reconnectTimerRef.current = setTimeout(() => connectRoom(attempt + 1), delay)
+          }
+        })
+
+        await room.connect(url, token)
+        await syncTracks()
+      } catch (err) {
+        console.warn('[CandidateLiveKit] Connection failed:', err)
         if (!destroyedRef.current) {
-          const delay = reconnectDelayRef.current
-          reconnectDelayRef.current = Math.min(delay * 2, 30_000)  // exponential back-off capped at 30 s
-          console.log(`[CandidateWebRTC] Reconnecting in ${delay}ms...`)
-          reconnectTimerRef.current = setTimeout(connect, delay)
-        }
-      }
-
-      ws.onmessage = async (event) => {
-        try {
-          const msg = JSON.parse(event.data)
-          const adminId = msg.admin_id || msg.spectator_id || msg.viewer_id || 'admin'
-
-          if (msg.type === 'pong' || msg.type === 'ping') return  // heartbeat reply — ignore
-
-          if (msg.type === 'admin_connected') {
-            console.log(`[CandidateWebRTC] Admin connected: ${adminId}`)
-            const hasCam = mediaStreamRef.current?.getVideoTracks()?.some(t => t.readyState === 'live')
-            const hasScr = secondaryMediaStreamRef?.current?.getVideoTracks()?.some(t => t.readyState === 'live')
-            if (hasCam || hasScr) {
-              try {
-                ws.send(JSON.stringify({ type: 'candidate_connected', target_admin_id: adminId }))
-              } catch (_) {}
-            }
-            return
-          }
-
-          if (msg.type === 'webrtc_offer') {
-            console.log(`[CandidateWebRTC] Received offer from ${msg.role === 'spectator' ? 'spectator' : 'admin'}: ${adminId}`)
-
-            ;(async () => {
-            // Await dynamic ICE servers from backend — ensures TURN credentials are fetched
-            // before RTCPeerConnection is created
-            await initIceServers()
-
-            // Wait up to 3 seconds if tracks are in the process of initializing
-            let cameraStream = mediaStreamRef.current
-            let screenStream = secondaryMediaStreamRef?.current
-            let cameraVideoTrack = cameraStream?.getVideoTracks()?.find(t => t.readyState === 'live')
-            let screenVideoTrack = screenStream?.getVideoTracks()?.find(t => t.readyState === 'live')
-
-            if (!cameraVideoTrack && !screenVideoTrack) {
-              console.log('[CandidateWebRTC] Waiting for camera/screen tracks to become live...')
-              for (let i = 0; i < 10; i++) {
-                await new Promise(r => setTimeout(r, 300))
-                cameraStream = mediaStreamRef.current
-                screenStream = secondaryMediaStreamRef?.current
-                cameraVideoTrack = cameraStream?.getVideoTracks()?.find(t => t.readyState === 'live')
-                screenVideoTrack = screenStream?.getVideoTracks()?.find(t => t.readyState === 'live')
-                if (cameraVideoTrack || screenVideoTrack) break
-              }
-            }
-
-            const audioTrack = (screenStream?.getAudioTracks()?.find(t => t.readyState === 'live')) ||
-                               (cameraStream?.getAudioTracks()?.find(t => t.readyState === 'live'))
-
-            if (!cameraVideoTrack && !screenVideoTrack) {
-              console.warn('[CandidateWebRTC] No live video tracks available after waiting — sending notice.')
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({
-                  type: 'candidate_not_ready',
-                  target_admin_id: adminId,
-                  viewer_id: adminId,
-                  spectator_id: adminId,
-                  reason: 'tracks_initializing'
-                }))
-              }
-              return
-            }
-
-            // Close any stale peer connection for this admin
-            if (pcsRef.current[adminId]) {
-              try { pcsRef.current[adminId].close() } catch (_) {}
-            }
-
-            const pc = new RTCPeerConnection({
-              iceServers: getIceServers(),
-            })
-            console.log('[CandidateWebRTC] RTCPeerConnection created with', getIceServers().length, 'ICE servers')
-            pcsRef.current[adminId] = pc
-
-            const streamTier = msg.stream_tier || (adminId.startsWith('grid_') ? 'low' : 'high')
-            const isLowTier = streamTier === 'low'
-            console.log(`[CandidateWebRTC] Negotiating peer connection with tier: ${streamTier.toUpperCase()} for viewer: ${adminId}`)
-
-            pc.onicecandidate = (e) => {
-              if (e.candidate && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({
-                  type: 'webrtc_ice_candidate',
-                  candidate: e.candidate,
-                  target_admin_id: adminId,
-                  viewer_id: adminId,
-                  spectator_id: adminId,
-                  offer_id: msg.offer_id,
-                }))
-              }
-            }
-
-            pc.onconnectionstatechange = () => {
-              console.log(`[CandidateWebRTC] PC state [${adminId}]: ${pc.connectionState}`)
-              if (pc.connectionState === 'connected') {
-                try {
-                  const trans = pc.getTransceivers()
-                  trans.forEach(t => {
-                    if (t.sender && typeof t.sender.generateKeyFrame === 'function') {
-                      t.sender.generateKeyFrame().catch(() => {})
-                    }
-                  })
-                } catch (_) {}
-              }
-            }
-
-            // 1. Set Remote Description FIRST (JSEP RFC 8829 Answerer Protocol)
-            await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp))
-
-            // 2. Map candidate tracks directly to incoming transceivers from the offer
-            const transceivers = pc.getTransceivers()
-            const videoTransceivers = transceivers.filter(t => t.receiver?.track?.kind === 'video' || t.sender?.track?.kind === 'video')
-            const audioTransceivers = transceivers.filter(t => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio')
-
-            let cameraSender = null
-            let screenSender = null
-
-            // Slot 0 (Video): Camera track (or screen if only screen is active)
-            if (videoTransceivers.length > 0) {
-              const camTransceiver = videoTransceivers[0]
-              if (cameraVideoTrack) {
-                console.log(`[CandidateWebRTC] Attaching camera track (${isLowTier ? '360p Low Tier' : '720p High Tier'}) to transceiver 0`)
-                await camTransceiver.sender.replaceTrack(cameraVideoTrack)
-                camTransceiver.direction = 'sendonly'
-                cameraSender = camTransceiver.sender
-              } else if (screenVideoTrack) {
-                console.log('[CandidateWebRTC] Attaching screen track to transceiver 0 (fallback)')
-                await camTransceiver.sender.replaceTrack(screenVideoTrack)
-                camTransceiver.direction = 'sendonly'
-                screenSender = camTransceiver.sender
-              } else {
-                camTransceiver.direction = 'inactive'
-              }
-            } else if (cameraVideoTrack) {
-              cameraSender = pc.addTrack(cameraVideoTrack, cameraStream || new MediaStream([cameraVideoTrack]))
-            }
-
-            // Slot 1 (Video): Screen track (High tier only)
-            if (videoTransceivers.length > 1) {
-              const scrTransceiver = videoTransceivers[1]
-              if (!isLowTier && screenVideoTrack && screenVideoTrack !== cameraVideoTrack) {
-                console.log('[CandidateWebRTC] Attaching screen track to transceiver 1 (High Tier)')
-                await scrTransceiver.sender.replaceTrack(screenVideoTrack)
-                scrTransceiver.direction = 'sendonly'
-                screenSender = scrTransceiver.sender
-              } else {
-                scrTransceiver.direction = 'inactive'
-              }
-            } else if (!isLowTier && screenVideoTrack && !screenSender) {
-              screenSender = pc.addTrack(screenVideoTrack, screenStream || new MediaStream([screenVideoTrack]))
-            }
-
-            // Slot 2 (Audio): Microphone / Mixed Audio track
-            if (audioTransceivers.length > 0) {
-              const audTransceiver = audioTransceivers[0]
-              if (!isLowTier && audioTrack) {
-                console.log('[CandidateWebRTC] Attaching audio track to transceiver (High Tier)')
-                await audTransceiver.sender.replaceTrack(audioTrack)
-                audTransceiver.direction = 'sendonly'
-              } else {
-                audTransceiver.direction = 'inactive'
-              }
-            } else if (!isLowTier && audioTrack) {
-              pc.addTrack(audioTrack, new MediaStream([audioTrack]))
-            }
-
-            // Flush any ICE candidates queued before remoteDescription was set
-            const queued = pendingIceCandidatesRef.current[adminId] || []
-            delete pendingIceCandidatesRef.current[adminId]
-            for (const cand of queued) {
-              try {
-                await pc.addIceCandidate(new RTCIceCandidate(cand))
-              } catch (iceErr) {
-                console.warn('[CandidateWebRTC] Error adding queued ICE candidate:', iceErr)
-              }
-            }
-
-            const answer = await pc.createAnswer()
-            await pc.setLocalDescription(answer)
-
-            // Safely apply encoding parameters after descriptions are set
-            if (cameraSender) {
-              try {
-                const params = cameraSender.getParameters()
-                if (!params.encodings || params.encodings.length === 0) {
-                  params.encodings = [{}]
-                }
-                if (isLowTier) {
-                  params.encodings[0].scaleResolutionDownBy = 2.0
-                  params.encodings[0].maxFramerate = 15
-                  params.encodings[0].maxBitrate = 200000
-                } else {
-                  params.encodings[0].scaleResolutionDownBy = 1.0
-                  params.encodings[0].maxFramerate = 24
-                  params.encodings[0].maxBitrate = 900000
-                }
-                try {
-                  await cameraSender.setParameters(params)
-                } catch (paramInnerErr) {
-                  delete params.encodings[0].scaleResolutionDownBy
-                  await cameraSender.setParameters(params)
-                }
-                console.log(`[CandidateWebRTC] Successfully set ${streamTier.toUpperCase()} tier encoding parameters on camera sender.`)
-              } catch (paramErr) {
-                console.warn('[CandidateWebRTC] Could not set camera encoding parameters:', paramErr)
-              }
-            }
-
-            if (screenSender) {
-              try {
-                const sParams = screenSender.getParameters()
-                if (!sParams.encodings || sParams.encodings.length === 0) {
-                  sParams.encodings = [{}]
-                }
-                sParams.encodings[0].maxFramerate = 15
-                sParams.encodings[0].maxBitrate = 1200000
-                await screenSender.setParameters(sParams)
-                console.log('[CandidateWebRTC] Successfully set screen encoding parameters.')
-              } catch (sErr) {
-                console.warn('[CandidateWebRTC] Could not set screen encoding parameters:', sErr)
-              }
-            }
-
-            console.log(`[CandidateWebRTC] Sending answer to viewer: ${adminId}`)
-            ws.send(JSON.stringify({
-              type: 'webrtc_answer',
-              sdp: pc.localDescription,
-              target_admin_id: adminId,
-              viewer_id: adminId,
-              spectator_id: adminId,
-              offer_id: msg.offer_id,
-            }))
-
-            })()
-
-          } else if (msg.type === 'webrtc_ice_candidate') {
-            const pc = pcsRef.current[adminId]
-            if (pc && pc.remoteDescription && pc.remoteDescription.type) {
-              try {
-                await pc.addIceCandidate(new RTCIceCandidate(msg.candidate))
-              } catch (iceErr) {
-                console.warn('[CandidateWebRTC] addIceCandidate error:', iceErr)
-              }
-            } else {
-              // Queue candidate until remoteDescription is ready
-              if (!pendingIceCandidatesRef.current[adminId]) {
-                pendingIceCandidatesRef.current[adminId] = []
-              }
-              pendingIceCandidatesRef.current[adminId].push(msg.candidate)
-            }
-
-          } else if (msg.type === 'admin_disconnected') {
-            const disconnectedAdminId = msg.admin_id
-            if (disconnectedAdminId && pcsRef.current[disconnectedAdminId]) {
-              console.log(`[CandidateWebRTC] Admin disconnected: ${disconnectedAdminId}, closing PC`)
-              try { pcsRef.current[disconnectedAdminId].close() } catch (_) {}
-              delete pcsRef.current[disconnectedAdminId]
-              delete pendingIceCandidatesRef.current[disconnectedAdminId]
-            }
-          }
-        } catch (err) {
-          console.error('[CandidateWebRTC] Error handling message:', err)
+          const delay = Math.min(2500 * Math.pow(1.5, attempt), 20000)
+          clearTimeout(reconnectTimerRef.current)
+          reconnectTimerRef.current = setTimeout(() => connectRoom(attempt + 1), delay)
         }
       }
     }
 
-    connect()
+    connectRoom(0)
+    const trackPollId = setInterval(syncTracks, 2000)
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && !destroyedRef.current) {
-        if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED || wsRef.current.readyState === WebSocket.CLOSING) {
-          console.log('[CandidateWebRTC] Candidate tab focused: socket closed. Reconnecting immediately...')
+        const state = roomRef.current?.state
+        if (!roomRef.current || state === ConnectionState.Disconnected) {
           clearTimeout(reconnectTimerRef.current)
-          connect()
+          connectRoom(0)
+        } else {
+          syncTracks()
         }
       }
     }
@@ -406,30 +254,40 @@ export default function useCandidateWebRTC(linkId, mediaStreamRef, telemetryData
 
     return () => {
       destroyedRef.current = true
+      clearInterval(trackPollId)
+      clearTimeout(reconnectTimerRef.current)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
       window.removeEventListener('focus', handleVisibilityChange)
-      clearTimeout(reconnectTimerRef.current)
-      clearInterval(heartbeatTimerRef.current)
-      if (wsRef.current) wsRef.current.close()
-      Object.values(pcsRef.current).forEach(pc => {
-        try { pc.close() } catch (_) {}
-      })
-      pendingIceCandidatesRef.current = {}
+
+      const room = roomRef.current
+      roomRef.current = null
+      ;(async () => {
+        if (room) {
+          await unpublishSlot(room, 'camera')
+          await unpublishSlot(room, 'audio')
+          await unpublishSlot(room, 'screen')
+          try {
+            await room.disconnect(false)
+          } catch (_) {}
+        }
+      })()
+      publishedTracksRef.current = { camera: null, audio: null, screen: null }
     }
   }, [linkId, mediaStreamRef, monitoringToken, secondaryMediaStreamRef])
 
-  // ─── Telemetry heartbeat ────────────────────────────────────────────────────
+  // ─── Telemetry heartbeat & LiveKit DataChannel broadcast ──────────────────
   useEffect(() => {
-    if (!linkId || !monitoringToken) return
+    if (!linkId || !monitoringToken) return undefined
 
     let audioContext = null
     let analyser = null
     let audioData = null
     let measuredStream = null
+    const textEncoder = new TextEncoder()
 
     const measureAudioLevel = () => {
-      const stream = mediaStreamRef.current
-      if (!stream?.getAudioTracks().some(t => t.readyState === 'live')) return 0
+      const stream = mediaStreamRef?.current
+      if (!stream?.getAudioTracks().some((t) => t.readyState === 'live')) return 0
       try {
         if (!analyser || measuredStream !== stream) {
           audioContext?.close().catch(() => {})
@@ -460,26 +318,31 @@ export default function useCandidateWebRTC(linkId, mediaStreamRef, telemetryData
 
       const payload = { ...current, audio_level: measureAudioLevel() }
 
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({
-          type: 'telemetry',
-          data: payload,
-        }))
-      } else {
-        // Fallback to HTTP if WebRTC signaling socket is blocked or reconnecting
+      const room = roomRef.current
+      if (room && room.state === ConnectionState.Connected) {
         try {
-          const baseUrl = (API_BASE_URL || '').replace(/\/+$/, '')
-          await fetch(`${baseUrl}/webrtc/telemetry/${linkId}`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${monitoringToken}`
-            },
-            body: JSON.stringify(payload)
+          const encoded = textEncoder.encode(
+            JSON.stringify({ type: 'telemetry', data: payload }),
+          )
+          room.localParticipant.publishData(encoded, {
+            reliable: false,
+            topic: 'telemetry',
           })
-        } catch (err) {
-          // Silent catch for telemetry
-        }
+        } catch (_) {}
+      }
+
+      try {
+        const baseUrl = (API_BASE_URL || '').replace(/\/+$/, '')
+        await fetch(`${baseUrl}/api/webrtc/telemetry/${linkId}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${monitoringToken}`,
+          },
+          body: JSON.stringify(payload),
+        })
+      } catch (_) {
+        // Non-fatal telemetry retry next interval
       }
     }
 
@@ -492,5 +355,5 @@ export default function useCandidateWebRTC(linkId, mediaStreamRef, telemetryData
     }
   }, [linkId, mediaStreamRef, monitoringToken])
 
-  return wsRef
+  return roomRef
 }
