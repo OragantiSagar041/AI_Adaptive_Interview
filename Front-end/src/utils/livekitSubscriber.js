@@ -11,7 +11,8 @@ export function connectLiveKitViewer({
   linkId,
   authToken,
   role = 'admin', // 'admin' | 'spectator'
-  tier = 'high',  // 'low' (grid camera-only 360p) | 'high' (720p camera + screen + audio)
+  tier = 'high',  // 'low' (grid camera-only 180p/360p) | 'high' (540p camera or screen + audio)
+  preferredView = 'camera', // 'camera' | 'screen' for high-tier active-view subscription
   onStatusChange,
   onTracksChange,
   onTelemetry,
@@ -22,12 +23,32 @@ export function connectLiveKitViewer({
   let room = null
   let reconnectTimer = null
   let attempt = 0
+  let activeView = preferredView === 'screen' ? 'screen' : 'camera'
   const textDecoder = new TextDecoder()
 
   const isLowTier = tier === 'low'
 
   const safeStatus = (next) => {
     if (!disposed && onStatusChange) onStatusChange(next)
+  }
+
+  const hasPublishedScreenTrack = (activeRoom) => {
+    if (!activeRoom) return false
+    let found = false
+    activeRoom.remoteParticipants.forEach((participant) => {
+      const id = String(participant.identity || '')
+      if (id.startsWith('admin_') || id.startsWith('spectator_')) return
+      participant.trackPublications.forEach((pub) => {
+        if (
+          pub.kind === Track.Kind.Video &&
+          (pub.source === Track.Source.ScreenShare || pub.trackName === 'screen') &&
+          !pub.isMuted
+        ) {
+          found = true
+        }
+      })
+    })
+    return found
   }
 
   const collectMediaAndEmit = (activeRoom) => {
@@ -37,6 +58,8 @@ export function connectLiveKitViewer({
     let screenVideoTrack = null
     const audioTracks = []
     let candidatePresent = false
+    let hasScreenPublished = false
+    let hasCameraPublished = false
     let spectators = 0
 
     activeRoom.remoteParticipants.forEach((participant) => {
@@ -51,6 +74,14 @@ export function connectLiveKitViewer({
       candidatePresent = true
 
       participant.trackPublications.forEach((pub) => {
+        if (pub.kind === Track.Kind.Video && !pub.isMuted) {
+          if (pub.source === Track.Source.ScreenShare || pub.trackName === 'screen') {
+            hasScreenPublished = true
+          } else {
+            hasCameraPublished = true
+          }
+        }
+
         const mediaTrack = pub.track?.mediaStreamTrack
         if (!mediaTrack || mediaTrack.readyState !== 'live') return
 
@@ -72,8 +103,8 @@ export function connectLiveKitViewer({
       onSpectatorCountChange(spectators)
     }
 
-    const hasCam = Boolean(cameraVideoTrack)
-    const hasScreen = Boolean(screenVideoTrack)
+    const hasCam = Boolean(cameraVideoTrack || hasCameraPublished)
+    const hasScreen = Boolean(screenVideoTrack || hasScreenPublished)
     const allTracks = [
       ...(cameraVideoTrack ? [cameraVideoTrack] : []),
       ...(screenVideoTrack ? [screenVideoTrack] : []),
@@ -108,7 +139,8 @@ export function connectLiveKitViewer({
     }
   }
 
-  const applyPublicationPolicy = (publication, participant) => {
+  const applyPublicationPolicy = (publication, participant, activeRoom = room) => {
+    if (!publication) return
     const id = String(participant?.identity || '')
     // Never subscribe to other admins/spectators
     if (id.startsWith('admin_') || id.startsWith('spectator_')) {
@@ -128,7 +160,7 @@ export function connectLiveKitViewer({
     const isAudio = publication.kind === Track.Kind.Audio
 
     if (isLowTier) {
-      // Grid view: camera video ONLY at LOW quality (360p/15fps)
+      // Grid view: camera video ONLY at LOW quality (180p/360p)
       if (isCamera) {
         try {
           publication.setSubscribed(true)
@@ -142,11 +174,24 @@ export function connectLiveKitViewer({
       return
     }
 
-    // Focus / Spectator view: 720p camera + screen + audio
-    if (isCamera || isScreen || isAudio) {
+    // Focus / Spectator view: keep audio active and only subscribe to the active video stream
+    // so Dynacast automatically pauses the hidden stream's candidate uplink.
+    const wantScreen = activeView === 'screen' && hasPublishedScreenTrack(activeRoom)
+    if (isAudio) {
       try {
         publication.setSubscribed(true)
-        if (isCamera || isScreen) {
+      } catch (_) {}
+    } else if (isCamera) {
+      try {
+        publication.setSubscribed(!wantScreen)
+        if (!wantScreen) {
+          publication.setVideoQuality(VideoQuality.HIGH)
+        }
+      } catch (_) {}
+    } else if (isScreen) {
+      try {
+        publication.setSubscribed(wantScreen)
+        if (wantScreen) {
           publication.setVideoQuality(VideoQuality.HIGH)
         }
       } catch (_) {}
@@ -157,7 +202,7 @@ export function connectLiveKitViewer({
     if (!activeRoom) return
     activeRoom.remoteParticipants.forEach((participant) => {
       participant.trackPublications.forEach((publication) => {
-        applyPublicationPolicy(publication, participant)
+        applyPublicationPolicy(publication, participant, activeRoom)
       })
     })
     collectMediaAndEmit(activeRoom)
@@ -222,11 +267,12 @@ export function connectLiveKitViewer({
       })
 
       room.on(RoomEvent.TrackPublished, (publication, participant) => {
-        applyPublicationPolicy(publication, participant)
+        applyPublicationPolicy(publication, participant, room)
         collectMediaAndEmit(room)
       })
 
-      room.on(RoomEvent.TrackSubscribed, () => {
+      room.on(RoomEvent.TrackSubscribed, (_track, publication, participant) => {
+        applyPublicationPolicy(publication, participant, room)
         collectMediaAndEmit(room)
       })
 
@@ -280,7 +326,7 @@ export function connectLiveKitViewer({
 
   connect()
 
-  return () => {
+  const disconnect = () => {
     disposed = true
     clearTimeout(reconnectTimer)
     if (room) {
@@ -289,4 +335,15 @@ export function connectLiveKitViewer({
       closingRoom.disconnect().catch(() => {})
     }
   }
+
+  disconnect.setPreferredView = (nextView) => {
+    const normalized = nextView === 'screen' ? 'screen' : 'camera'
+    if (activeView === normalized) return
+    activeView = normalized
+    if (!disposed && room && room.state === ConnectionState.Connected) {
+      syncAllSubscriptions(room)
+    }
+  }
+
+  return disconnect
 }

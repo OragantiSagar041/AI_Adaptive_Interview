@@ -81,7 +81,7 @@ export default function useCandidateWebRTC(
         const desiredScreen =
           rawScreen && rawScreen.id !== desiredCamera?.id ? rawScreen : null
 
-        // 1. Camera video (clone source track + Simulcast 720p high / 360p low)
+        // 1. Camera video (clone source track + 540p cap + Simulcast 360p/180p)
         const curCam = publishedTracksRef.current.camera
         if (
           curCam &&
@@ -98,8 +98,8 @@ export default function useCandidateWebRTC(
             source: Track.Source.Camera,
             simulcast: true,
             videoEncoding: {
-              maxBitrate: 900_000,
-              maxFramerate: 24,
+              maxBitrate: 450_000,
+              maxFramerate: 15,
             },
             videoSimulcastLayers: [VideoPresets.h360, VideoPresets.h180],
           })
@@ -148,11 +148,12 @@ export default function useCandidateWebRTC(
           const pub = await room.localParticipant.publishTrack(scrClone, {
             name: 'screen',
             source: Track.Source.ScreenShare,
-            simulcast: false,
+            simulcast: true,
             videoEncoding: {
-              maxBitrate: 1_200_000,
-              maxFramerate: 15,
+              maxBitrate: 550_000,
+              maxFramerate: 10,
             },
+            videoSimulcastLayers: [VideoPresets.h360],
           })
           publishedTracksRef.current.screen = {
             sourceTrack: desiredScreen,

@@ -72,6 +72,7 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
   const [isMuted, setIsMuted] = useState(false)
 
   const videoRef = useRef(null)
+  const viewerRef = useRef(null)
   const token = useSelector((state) => state.auth.token)
 
   const sessionId =
@@ -192,7 +193,7 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
     setTimeout(() => setCopied(false), 2500)
   }
 
-  // ── LiveKit High-Tier Subscription (720p Camera + ScreenShare + Audio) ──────
+  // ── LiveKit High-Tier Subscription (540p Camera or ScreenShare + Audio) ───
   useEffect(() => {
     if (!isOpen || !sessionId || sessionId === 'undefined' || !token) return undefined
 
@@ -206,6 +207,7 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
       authToken: token,
       role: 'admin',
       tier: 'high',
+      preferredView: 'camera',
       onStatusChange: (nextStatus) => setStatus(nextStatus),
       onTracksChange: ({ stream, cameraStream, screenStream, hasCamera, hasScreen }) => {
         setStreams({ camera: cameraStream, screen: screenStream, combined: stream })
@@ -215,14 +217,20 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
       onSpectatorCountChange: (count) => setLiveKitSpectatorCount(count),
       onNetworkIssueChange: (down) => setIsCandidateNetworkDown(Boolean(down)),
     })
+    viewerRef.current = disconnect
 
     return () => {
+      viewerRef.current = null
       disconnect()
       if (videoRef.current) videoRef.current.srcObject = null
       setStreams({ camera: null, screen: null, combined: null })
       setTrackAvailability({ camera: false, screen: false })
     }
   }, [isOpen, sessionId, token, retryCount])
+
+  useEffect(() => {
+    viewerRef.current?.setPreferredView?.(viewMode)
+  }, [viewMode])
 
   const handleManualRetry = useCallback(() => {
     setStatus('connecting')
@@ -399,7 +407,7 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
             <span className="text-[0.65rem] font-bold text-slate-500 uppercase tracking-wider mb-1">Status</span>
             <div className="flex items-center gap-1.5 font-bold text-sm">
               {status === 'streaming' ? (
-                <span className="text-emerald-600">LIVE (720p SFU)</span>
+                <span className="text-emerald-600">LIVE (540p SFU)</span>
               ) : status === 'connecting' ? (
                 <span className="text-amber-500">Connecting...</span>
               ) : status === 'waiting_tracks' ? (

@@ -129,7 +129,7 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
       <div className="absolute left-2 top-2 z-10 flex items-center gap-1.5">
         <div className="flex items-center gap-1 rounded bg-black/60 backdrop-blur-sm px-1.5 py-0.5 text-[9px] font-medium text-slate-300 border border-white/10">
           <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
-          <span>360p · SFU</span>
+          <span>180p · SFU</span>
         </div>
         {activeAlerts > 0 && (
           <div className="flex items-center gap-1 rounded bg-rose-600/90 backdrop-blur-sm px-1.5 py-0.5 text-[9px] font-bold text-white border border-rose-400/40">
@@ -143,9 +143,9 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
       <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-indigo-950/60 opacity-0 group-hover:opacity-100 transition-opacity duration-200 backdrop-blur-[2px]">
         <div className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white shadow-md">
           <Maximize2 size={13} />
-          <span>Inspect in HD (720p)</span>
+          <span>Inspect in HD (540p)</span>
         </div>
-        <span className="mt-1 text-[10px] text-indigo-200 font-medium">Dual camera + screen & audio</span>
+        <span className="mt-1 text-[10px] text-indigo-200 font-medium">Camera / screen switch & live audio</span>
       </div>
 
       {!stream && (
@@ -272,7 +272,7 @@ export default function MultiCandidateStreamModal({ isOpen, onClose, sessions = 
           <span>Multi-Candidate Stream Monitor (LiveKit SFU Grid)</span>
         </div>
       }
-      subtitle="Paginated 360p simulcast grid supporting 100–500 live candidates. Click any tile for 720p HD + screen."
+      subtitle="Paginated 180p/360p simulcast grid supporting 100–500 live candidates. Click any tile for 540p view + audio."
       maxWidth="max-w-7xl"
       footer={
         <div className="flex flex-wrap items-center justify-between gap-3 w-full">
@@ -368,7 +368,7 @@ export default function MultiCandidateStreamModal({ isOpen, onClose, sessions = 
 
           <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
             <span className="text-slate-500 font-medium">Per page:</span>
-            {[8, 12].map((size) => (
+            {[4, 8, 12].map((size) => (
               <button
                 key={size}
                 type="button"
@@ -386,7 +386,7 @@ export default function MultiCandidateStreamModal({ isOpen, onClose, sessions = 
           </div>
 
           <span className="hidden sm:flex items-center gap-1.5 text-slate-500 ml-1">
-            <Camera size={13} /> 360p / 15 FPS
+            <Camera size={13} /> 180p/360p · 15 FPS
           </span>
         </div>
       </div>

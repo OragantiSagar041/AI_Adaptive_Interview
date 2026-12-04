@@ -69,6 +69,7 @@ export default function SpectatorPage() {
   const [activeView, setActiveView] = useState('camera') // 'camera' | 'screen'
 
   const videoRef = useRef(null)
+  const viewerRef = useRef(null)
   const violationsRef = useRef([])
 
   useEffect(() => {
@@ -80,6 +81,7 @@ export default function SpectatorPage() {
       authToken: token,
       role: 'spectator',
       tier: 'high',
+      preferredView: 'camera',
       onStatusChange: (nextStatus) => setStatus(nextStatus),
       onTracksChange: ({ stream, cameraStream, screenStream, hasScreen }) => {
         setStreams({
@@ -106,13 +108,19 @@ export default function SpectatorPage() {
         }
       },
     })
+    viewerRef.current = disconnect
 
     return () => {
+      viewerRef.current = null
       disconnect()
       if (videoRef.current) videoRef.current.srcObject = null
       setStreams({ camera: null, screen: null, combined: null, hasScreen: false })
     }
   }, [linkId, token, retryCount])
+
+  useEffect(() => {
+    viewerRef.current?.setPreferredView?.(activeView)
+  }, [activeView])
 
   useEffect(() => {
     if (activeView === 'screen' && !streams.hasScreen) {

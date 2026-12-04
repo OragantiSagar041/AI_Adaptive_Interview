@@ -974,7 +974,7 @@ export default function VoiceInterviewPage() {
             let freshCam = null
             try {
               freshCam = await navigator.mediaDevices.getUserMedia({
-                video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15, max: 20 } },
+                video: { width: { ideal: 960, max: 960 }, height: { ideal: 540, max: 540 }, frameRate: { ideal: 15, max: 15 } },
                 audio: needAudio,
               })
             } catch (_) {
@@ -1038,7 +1038,7 @@ export default function VoiceInterviewPage() {
     let screenStream = null
     try {
       screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { displaySurface: 'monitor', frameRate: 15, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: { displaySurface: 'monitor', frameRate: { ideal: 10, max: 15 }, width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 } },
         audio: true
       })
     } catch (_) {
@@ -1167,7 +1167,7 @@ export default function VoiceInterviewPage() {
         if (!micStream || micStream.getTracks().some(t => t.readyState === 'ended')) {
           try {
             micStream = await navigator.mediaDevices.getUserMedia({
-              video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15, max: 20 } },
+              video: { width: { ideal: 960, max: 960 }, height: { ideal: 540, max: 540 }, frameRate: { ideal: 15, max: 15 } },
               audio: true,
             })
           } catch (_) {
@@ -3904,7 +3904,7 @@ export default function VoiceInterviewPage() {
             }
             navigator.mediaDevices.getUserMedia({
               audio: true,
-              video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15, max: 20 } }
+              video: { width: { ideal: 960, max: 960 }, height: { ideal: 540, max: 540 }, frameRate: { ideal: 15, max: 15 } }
             }).catch(() => navigator.mediaDevices.getUserMedia({ audio: true, video: true })).then(stream => {
               cameraStreamRef.current = stream;
               attachVoiceCameraRecovery(stream);

@@ -62,6 +62,17 @@ export const useInterviewMedia = ({
 
   const MIN_SEGMENT_MS = 700
   const SEGMENT_MIN_PEAK_RMS = 0.012
+  const CAMERA_VIDEO_CONSTRAINTS = {
+    width: { ideal: 960, max: 960 },
+    height: { ideal: 540, max: 540 },
+    frameRate: { ideal: 15, max: 15 },
+  }
+  const SCREEN_VIDEO_CONSTRAINTS = {
+    displaySurface: 'monitor',
+    width: { ideal: 1280, max: 1280 },
+    height: { ideal: 720, max: 720 },
+    frameRate: { ideal: 10, max: 15 },
+  }
   const isCleaningUpRef = useRef(false)
   const cameraRecoveringRef = useRef(false)
 
@@ -369,7 +380,7 @@ export const useInterviewMedia = ({
         let freshCamStream = null
         try {
           freshCamStream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15 } },
+            video: CAMERA_VIDEO_CONSTRAINTS,
             audio: false,
           })
         } catch (_) {
@@ -427,7 +438,7 @@ export const useInterviewMedia = ({
       try {
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15 } },
+            video: CAMERA_VIDEO_CONSTRAINTS,
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
@@ -463,10 +474,21 @@ export const useInterviewMedia = ({
 
       let screenStream = null;
       try {
-        screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { displaySurface: "monitor", frameRate: 15 },
-          audio: false
-        })
+        try {
+          screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: SCREEN_VIDEO_CONSTRAINTS,
+            audio: false
+          })
+        } catch (constraintErr) {
+          if (constraintErr?.name === 'OverconstrainedError' || constraintErr?.name === 'ConstraintNotSatisfiedError' || constraintErr?.name === 'TypeError') {
+            screenStream = await navigator.mediaDevices.getDisplayMedia({
+              video: { displaySurface: "monitor", frameRate: 15 },
+              audio: false
+            })
+          } else {
+            throw constraintErr
+          }
+        }
       } catch (err) {
         console.error("Screen Share getDisplayMedia error:", err)
         stream.getTracks().forEach(t => t.stop())
@@ -651,11 +673,11 @@ export const useInterviewMedia = ({
       let screenStream = null
       try {
         screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { displaySurface: "monitor", frameRate: { ideal: 15 } },
+          video: SCREEN_VIDEO_CONSTRAINTS,
           audio: false
         })
       } catch (constraintErr) {
-        if (constraintErr?.name === 'OverconstrainedError' || constraintErr?.name === 'TypeError') {
+        if (constraintErr?.name === 'OverconstrainedError' || constraintErr?.name === 'ConstraintNotSatisfiedError' || constraintErr?.name === 'TypeError') {
           screenStream = await navigator.mediaDevices.getDisplayMedia({
             video: true,
             audio: false
