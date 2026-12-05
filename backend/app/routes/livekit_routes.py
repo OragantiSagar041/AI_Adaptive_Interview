@@ -134,7 +134,7 @@ def issue_livekit_token(
         )
     elif data.role == "admin":
         auth_context = _decode_dashboard_websocket_admin(raw_token)
-        if auth_context.get("role") != "master":
+        if auth_context.get("role") not in {"master", "super_admin", "superadmin"}:
             require_admin_capability(
                 auth_context["admin_id"],
                 "live_monitoring",
