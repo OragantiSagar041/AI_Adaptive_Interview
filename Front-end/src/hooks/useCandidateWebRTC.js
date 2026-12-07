@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { ConnectionState, Room, RoomEvent, Track, VideoPresets } from 'livekit-client'
 import { API_BASE_URL } from '../apiConfig'
+import { resolveLiveKitConnection } from '../utils/livekitUrl'
 
 /**
  * useCandidateWebRTC
@@ -182,7 +183,8 @@ export default function useCandidateWebRTC(
         if (!res.ok) {
           throw new Error(`LiveKit token HTTP ${res.status}`)
         }
-        const { token, url } = await res.json()
+        const payload = await res.json()
+        const { token, url } = resolveLiveKitConnection(payload)
         if (destroyedRef.current) return
 
         if (roomRef.current) {

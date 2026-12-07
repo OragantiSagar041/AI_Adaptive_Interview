@@ -20,4 +20,24 @@ describe('Frontend Core Sanity & WebRTC Config Tests', () => {
     // In local environments, it uses http://127.0.0.1:8000
     assert.ok(API_BASE_URL === '' || API_BASE_URL.includes('127.0.0.1') || API_BASE_URL.includes('localhost') || API_BASE_URL.includes('hireiq.co.in'), 'API_BASE_URL should fall back to valid origin or empty string');
   });
+
+  test('resolveLiveKitConnection handles url, wsUrl, fallback, and rejects missing/invalid URLs', async () => {
+    const { resolveLiveKitConnection } = await import('../src/utils/livekitUrl.js');
+    assert.deepEqual(
+      resolveLiveKitConnection({ token: 'tok1', url: 'wss://example.livekit.cloud/' }),
+      { token: 'tok1', url: 'wss://example.livekit.cloud' }
+    );
+    assert.deepEqual(
+      resolveLiveKitConnection({ token: 'tok2', wsUrl: 'https://example.livekit.cloud' }),
+      { token: 'tok2', url: 'wss://example.livekit.cloud' }
+    );
+    assert.deepEqual(
+      resolveLiveKitConnection({ token: 'tok3' }, '"example.livekit.cloud"'),
+      { token: 'tok3', url: 'wss://example.livekit.cloud' }
+    );
+    assert.throws(
+      () => resolveLiveKitConnection({ token: 'tok4', url: '' }, ''),
+      /LiveKit server URL missing/
+    );
+  });
 });

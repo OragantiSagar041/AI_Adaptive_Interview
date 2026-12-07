@@ -1,5 +1,6 @@
 import { ConnectionState, Room, RoomEvent, Track, VideoQuality } from 'livekit-client'
 import { API_BASE_URL } from '../apiConfig'
+import { resolveLiveKitConnection } from './livekitUrl'
 
 /**
  * Subscribe a viewer (admin grid card, admin focus modal, or spectator page)
@@ -225,7 +226,8 @@ export function connectLiveKitViewer({
       if (!res.ok) {
         throw new Error(`Token error (${res.status})`)
       }
-      const { token, url } = await res.json()
+      const payload = await res.json()
+      const { token, url } = resolveLiveKitConnection(payload)
       if (disposed) return
 
       if (room) {

@@ -40,11 +40,15 @@ class LiveKitTokenRequest(BaseModel):
     role: Literal["candidate", "admin", "spectator"]
 
 
+def _clean_env_str(value: Any) -> str:
+    return str(value or "").strip().strip('"').strip("'").strip()
+
+
 def _get_livekit_config() -> Dict[str, str]:
     """Read LiveKit credentials from environment or JSON Secrets Manager payloads."""
-    url = (os.getenv("LIVEKIT_URL") or "").strip()
-    api_key = (os.getenv("LIVEKIT_API_KEY") or "").strip()
-    api_secret = (os.getenv("LIVEKIT_API_SECRET") or "").strip()
+    url = _clean_env_str(os.getenv("LIVEKIT_URL"))
+    api_key = _clean_env_str(os.getenv("LIVEKIT_API_KEY"))
+    api_secret = _clean_env_str(os.getenv("LIVEKIT_API_SECRET"))
 
     if not (url and api_key and api_secret):
         for env_key in ("SECRETS", "APP_SECRETS", "SECRET_STRING", "SECRET_JSON", "LIVEKIT_CONFIG"):
@@ -54,9 +58,9 @@ def _get_livekit_config() -> Dict[str, str]:
             try:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
-                    url = url or str(parsed.get("LIVEKIT_URL") or "").strip()
-                    api_key = api_key or str(parsed.get("LIVEKIT_API_KEY") or "").strip()
-                    api_secret = api_secret or str(parsed.get("LIVEKIT_API_SECRET") or "").strip()
+                    url = url or _clean_env_str(parsed.get("LIVEKIT_URL"))
+                    api_key = api_key or _clean_env_str(parsed.get("LIVEKIT_API_KEY"))
+                    api_secret = api_secret or _clean_env_str(parsed.get("LIVEKIT_API_SECRET"))
                     if url and api_key and api_secret:
                         break
             except Exception:
@@ -66,6 +70,8 @@ def _get_livekit_config() -> Dict[str, str]:
         url = "wss://" + url[len("https://"):]
     elif url.startswith("http://"):
         url = "ws://" + url[len("http://"):]
+    elif url and "://" not in url:
+        url = "wss://" + url
 
     return {
         "url": url.rstrip("/"),
@@ -188,6 +194,7 @@ def issue_livekit_token(
     return {
         "token": jwt_token,
         "url": cfg["url"],
+        "wsUrl": cfg["url"],
         "room_name": canonical_link_id,
         "identity": identity,
         "role": data.role,
