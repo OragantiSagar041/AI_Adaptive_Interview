@@ -35,6 +35,10 @@ describe('Frontend Core Sanity & WebRTC Config Tests', () => {
       resolveLiveKitConnection({ token: 'tok3' }, '"example.livekit.cloud"'),
       { token: 'tok3', url: 'wss://example.livekit.cloud' }
     );
+    assert.deepEqual(
+      resolveLiveKitConnection({ token: 'tok3b', url: 'not a valid url' }, 'VITE_LIVEKIT_URL=wss://example.livekit.cloud'),
+      { token: 'tok3b', url: 'wss://example.livekit.cloud' }
+    );
     assert.throws(
       () => resolveLiveKitConnection({ token: 'tok4', url: '' }, ''),
       /LiveKit server URL missing/

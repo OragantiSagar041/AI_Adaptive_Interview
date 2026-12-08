@@ -9,9 +9,11 @@ concurrent sessions and 2-20+ concurrent viewers.
 import json
 import logging
 import os
+import re
 import uuid
 from datetime import timedelta
 from typing import Any, Dict, Literal, Optional
+from urllib.parse import urlparse
 
 import jwt
 from bson import ObjectId
@@ -41,12 +43,37 @@ class LiveKitTokenRequest(BaseModel):
 
 
 def _clean_env_str(value: Any) -> str:
-    return str(value or "").strip().strip('"').strip("'").strip()
+    return str(value or "").strip().strip('"').strip("'").strip("`").strip()
+
+
+def _normalize_livekit_url(raw_url: Any) -> str:
+    cleaned = _clean_env_str(raw_url).rstrip(",; ")
+    cleaned = re.sub(r"^(?:VITE_LIVEKIT_URL|LIVEKIT_URL)\s*=\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = _clean_env_str(cleaned)
+    if not cleaned:
+        return ""
+    if cleaned.startswith("https://"):
+        cleaned = "wss://" + cleaned[len("https://"):]
+    elif cleaned.startswith("http://"):
+        cleaned = "ws://" + cleaned[len("http://"):]
+    elif "://" not in cleaned:
+        cleaned = "wss://" + cleaned
+    return cleaned.rstrip("/")
+
+
+def _is_valid_livekit_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in {"ws", "wss"} and bool(parsed.netloc) and not any(ch.isspace() for ch in url)
+    except Exception:
+        return False
 
 
 def _get_livekit_config() -> Dict[str, str]:
     """Read LiveKit credentials from environment or JSON Secrets Manager payloads."""
-    url = _clean_env_str(os.getenv("LIVEKIT_URL"))
+    url = _normalize_livekit_url(os.getenv("LIVEKIT_URL"))
     api_key = _clean_env_str(os.getenv("LIVEKIT_API_KEY"))
     api_secret = _clean_env_str(os.getenv("LIVEKIT_API_SECRET"))
 
@@ -58,7 +85,7 @@ def _get_livekit_config() -> Dict[str, str]:
             try:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
-                    url = url or _clean_env_str(parsed.get("LIVEKIT_URL"))
+                    url = url or _normalize_livekit_url(parsed.get("LIVEKIT_URL"))
                     api_key = api_key or _clean_env_str(parsed.get("LIVEKIT_API_KEY"))
                     api_secret = api_secret or _clean_env_str(parsed.get("LIVEKIT_API_SECRET"))
                     if url and api_key and api_secret:
@@ -66,15 +93,8 @@ def _get_livekit_config() -> Dict[str, str]:
             except Exception:
                 pass
 
-    if url.startswith("https://"):
-        url = "wss://" + url[len("https://"):]
-    elif url.startswith("http://"):
-        url = "ws://" + url[len("http://"):]
-    elif url and "://" not in url:
-        url = "wss://" + url
-
     return {
-        "url": url.rstrip("/"),
+        "url": url,
         "api_key": api_key,
         "api_secret": api_secret,
     }
@@ -98,11 +118,13 @@ def _resolve_session_by_identifier(link_id: str) -> Optional[Dict[str, Any]]:
 def livekit_health():
     """Return non-sensitive configuration status for LiveKit SFU."""
     cfg = _get_livekit_config()
-    configured = bool(cfg["url"] and cfg["api_key"] and cfg["api_secret"])
+    url_valid = _is_valid_livekit_url(cfg["url"])
+    configured = bool(url_valid and cfg["api_key"] and cfg["api_secret"])
     return {
         "status": "ok" if configured else "unconfigured",
         "configured": configured,
         "url_configured": bool(cfg["url"]),
+        "url_valid": url_valid,
     }
 
 
@@ -116,10 +138,10 @@ def issue_livekit_token(
         raise HTTPException(status_code=401, detail="Authorization token is required")
 
     cfg = _get_livekit_config()
-    if not (cfg["url"] and cfg["api_key"] and cfg["api_secret"]):
+    if not (_is_valid_livekit_url(cfg["url"]) and cfg["api_key"] and cfg["api_secret"]):
         raise HTTPException(
             status_code=503,
-            detail="LiveKit SFU is not configured on the server (missing LIVEKIT_URL/API_KEY/API_SECRET)",
+            detail="LiveKit SFU is not properly configured on the server (missing or invalid LIVEKIT_URL/API_KEY/API_SECRET)",
         )
 
     raw_token = credentials.credentials
