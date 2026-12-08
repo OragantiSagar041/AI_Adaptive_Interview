@@ -12,6 +12,8 @@ export const useInterviewMedia = ({
   candidateNameRef,
   interviewLanguageRef,
   handleScreenShareStop,
+  onScreenShareRestarted,
+  isSubmittingRef,
   formatCandidateName,
   setTranscriptionText,
   startOrRestartSpeechRecognition,
@@ -59,11 +61,26 @@ export const useInterviewMedia = ({
   const transcribeInFlightRef = useRef(false)
 
   const MIN_SEGMENT_MS = 700
-  const SEGMENT_MIN_PEAK_RMS = 0.04
+  const SEGMENT_MIN_PEAK_RMS = 0.012
+  const CAMERA_VIDEO_CONSTRAINTS = {
+    width: { ideal: 960, max: 960 },
+    height: { ideal: 540, max: 540 },
+    frameRate: { ideal: 15, max: 15 },
+  }
+  const SCREEN_VIDEO_CONSTRAINTS = {
+    displaySurface: 'monitor',
+    width: { ideal: 1280, max: 1280 },
+    height: { ideal: 720, max: 720 },
+    frameRate: { ideal: 10, max: 15 },
+  }
+  const isCleaningUpRef = useRef(false)
+  const cameraRecoveringRef = useRef(false)
 
   // WebRTC Global Cleanup
   useEffect(() => {
+    isCleaningUpRef.current = false
     return () => {
+      isCleaningUpRef.current = true
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach(t => t.stop())
       }
@@ -338,18 +355,96 @@ export const useInterviewMedia = ({
     setTimeout(setupMedia, 500)
   }
 
+  const attachCameraTrackRecovery = (camStream) => {
+    const camVideoTrack = camStream?.getVideoTracks?.()?.[0]
+    if (!camVideoTrack) return
+    camVideoTrack.onended = async () => {
+      if (isCleaningUpRef.current || isSubmittingRef?.current || cameraRecoveringRef.current) return
+      cameraRecoveringRef.current = true
+      console.warn('[Media] Camera video track ended unexpectedly during active interview — attempting recovery...')
+      try {
+        let freshCamStream = null
+        try {
+          freshCamStream = await navigator.mediaDevices.getUserMedia({
+            video: CAMERA_VIDEO_CONSTRAINTS,
+            audio: false,
+          })
+        } catch (_) {
+          freshCamStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+        }
+        const freshVideoTrack = freshCamStream?.getVideoTracks?.()?.[0]
+        if (!freshVideoTrack || isCleaningUpRef.current || isSubmittingRef?.current) {
+          freshCamStream?.getTracks()?.forEach((t) => t.stop())
+          return
+        }
+        const currentStream = mediaStreamRef.current
+        let nextStream = freshCamStream
+        if (currentStream) {
+          const liveAudioTracks = currentStream.getAudioTracks().filter((t) => t.readyState === 'live')
+          currentStream.getVideoTracks().forEach((oldTrack) => {
+            currentStream.removeTrack(oldTrack)
+            try { oldTrack.stop() } catch (_) {}
+          })
+          nextStream = new MediaStream([freshVideoTrack, ...liveAudioTracks])
+        }
+        mediaStreamRef.current = nextStream
+        if (videoPreviewRef.current && nextStream) {
+          videoPreviewRef.current.srcObject = nextStream
+          videoPreviewRef.current.muted = true
+          videoPreviewRef.current.playsInline = true
+          videoPreviewRef.current.play().catch(() => {})
+        }
+        const shouldRecordVideo = sessionDetailRef.current?.record_video !== false
+        if (shouldRecordVideo && cameraRecorderRef.current && cameraRecorderRef.current.state === 'inactive') {
+          try {
+            const mimeType = recordedMimeTypeRef.current || 'video/webm'
+            const rec = new MediaRecorder(nextStream, { mimeType, videoBitsPerSecond: 350000, audioBitsPerSecond: 48000 })
+            if (!cameraChunksRef.current) cameraChunksRef.current = []
+            rec.ondataavailable = (e) => {
+              if (e.data && e.data.size > 0) cameraChunksRef.current.push(e.data)
+            }
+            rec.onerror = (e) => console.error('[REC_TRACE] Camera recorder error after recovery:', e)
+            cameraRecorderRef.current = rec
+            rec.start(1000)
+          } catch (_) {}
+        }
+        attachCameraTrackRecovery(nextStream)
+        console.log('[Media] Camera video track recovered successfully.')
+      } catch (recErr) {
+        console.warn('[Media] Camera auto-recovery failed:', recErr)
+      } finally {
+        cameraRecoveringRef.current = false
+      }
+    }
+  }
+
   const setupMedia = async () => {
     try {
       let stream
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 720 }, height: { ideal: 1280 }, frameRate: 15 },
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: CAMERA_VIDEO_CONSTRAINTS,
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true
+            }
+          })
+        } catch (constraintErr) {
+          if (constraintErr.name === 'OverconstrainedError' || constraintErr.name === 'ConstraintNotSatisfiedError') {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+              }
+            })
+          } else {
+            throw constraintErr
           }
-        })
+        }
       } catch (err) {
         console.error("Camera/Mic getUserMedia error:", err)
         if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
@@ -365,10 +460,21 @@ export const useInterviewMedia = ({
 
       let screenStream = null;
       try {
-        screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { displaySurface: "monitor", frameRate: 15 },
-          audio: false
-        })
+        try {
+          screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: SCREEN_VIDEO_CONSTRAINTS,
+            audio: false
+          })
+        } catch (constraintErr) {
+          if (constraintErr?.name === 'OverconstrainedError' || constraintErr?.name === 'ConstraintNotSatisfiedError' || constraintErr?.name === 'TypeError') {
+            screenStream = await navigator.mediaDevices.getDisplayMedia({
+              video: { displaySurface: "monitor", frameRate: 15 },
+              audio: false
+            })
+          } else {
+            throw constraintErr
+          }
+        }
       } catch (err) {
         console.error("Screen Share getDisplayMedia error:", err)
         stream.getTracks().forEach(t => t.stop())
@@ -389,6 +495,7 @@ export const useInterviewMedia = ({
 
       mediaStreamRef.current = stream
       screenStreamRef.current = screenStream
+      attachCameraTrackRecovery(stream)
 
       const previewVideo = videoPreviewRef.current || document.createElement('video')
       previewVideo.srcObject = stream
@@ -536,6 +643,7 @@ export const useInterviewMedia = ({
         background: '#161c2d',
         color: '#fff',
         customClass: {
+          container: '!z-[99999]',
           popup: 'border border-white/8 rounded-2xl shadow-2xl',
           title: 'text-xl font-bold text-white',
           htmlContainer: 'text-slate-300 text-sm',
@@ -548,13 +656,44 @@ export const useInterviewMedia = ({
 
   const restartScreenShare = async () => {
     try {
-      const screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { displaySurface: "monitor", frameRate: 15 },
-        audio: false
-      })
+      let screenStream = null
+      try {
+        screenStream = await navigator.mediaDevices.getDisplayMedia({
+          video: SCREEN_VIDEO_CONSTRAINTS,
+          audio: false
+        })
+      } catch (constraintErr) {
+        if (constraintErr?.name === 'OverconstrainedError' || constraintErr?.name === 'ConstraintNotSatisfiedError' || constraintErr?.name === 'TypeError') {
+          screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: false
+          })
+        } else {
+          throw constraintErr
+        }
+      }
+
+      const track = screenStream?.getVideoTracks()?.[0]
+      if (!track) {
+        throw new Error('no_screen_track')
+      }
+
+      const settings = track.getSettings ? track.getSettings() : {}
+      if (settings.displaySurface && settings.displaySurface !== 'monitor') {
+        screenStream.getTracks().forEach(t => { try { t.stop() } catch (_) {} })
+        throw new Error('entire_screen_required')
+      }
+
+      // Stop any previous screen stream/recorder cleanly before replacing
+      if (screenRecorderRef.current && screenRecorderRef.current.state !== 'inactive') {
+        try { screenRecorderRef.current.stop() } catch (_) {}
+      }
+      if (screenStreamRef.current && screenStreamRef.current !== screenStream) {
+        screenStreamRef.current.getVideoTracks().forEach(t => { try { t.stop() } catch (_) {} })
+      }
+
       screenStreamRef.current = screenStream
 
-      const track = screenStream.getVideoTracks()[0]
       track.onended = () => {
         if (handleScreenShareStop) handleScreenShareStop()
       }
@@ -589,14 +728,22 @@ export const useInterviewMedia = ({
       } else {
         console.log(`[REC_TRACE] Video recording is disabled for this session. Skipping Screen MediaRecorder restart.`)
       }
+
+      // Dismiss the blocking "Screen Sharing Stopped" modal and restore fullscreen
+      if (onScreenShareRestarted) onScreenShareRestarted()
+      if (enableFullscreen) enableFullscreen()
     } catch (e) {
+      const isSurfaceErr = e?.message === 'entire_screen_required'
       Swal.fire({
-        title: 'Screen Share Required',
-        text: 'You must re-enable screen sharing to continue.',
+        title: isSurfaceErr ? 'Entire Screen Required' : 'Screen Share Required',
+        text: isSurfaceErr
+          ? "Please select 'Entire Screen' to continue. Window or Tab sharing is not allowed."
+          : 'You must re-enable screen sharing to continue.',
         icon: 'warning',
         background: '#161c2d',
         color: '#fff',
         customClass: {
+          container: '!z-[99999]',
           popup: 'border border-white/8 rounded-2xl shadow-2xl',
           title: 'text-xl font-bold text-white',
           htmlContainer: 'text-slate-300 text-sm',

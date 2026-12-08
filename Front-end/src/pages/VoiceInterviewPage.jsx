@@ -292,7 +292,6 @@ export default function VoiceInterviewPage() {
   const mediaRecorderRef = useRef(null)
   const mediaStreamRef = useRef(null)
   const screenMimeTypeRef = useRef('video/webm')
-  const audioMixerCtxRef = useRef(null)
   const recordedChunksRef = useRef([])
   const recordedBytesRef = useRef(0)
   const screenRecordingTruncatedRef = useRef(false)
@@ -310,6 +309,10 @@ export default function VoiceInterviewPage() {
   const cameraBytesRef = useRef(0)
   const cameraRecordingTruncatedRef = useRef(false)
   const candidateVideoRef = useRef(null)
+  const rawScreenStreamRef = useRef(null)
+  const screenAudioCtxRef = useRef(null)
+  const cameraRecoveringRef = useRef(false)
+  const isScreenShareModalOpenRef = useRef(false)
 
 
 
@@ -875,86 +878,279 @@ export default function VoiceInterviewPage() {
     })
   }, [])
 
+  const startVoiceRecorder = useCallback(({ stream, preferredTypes, chunksRef, bytesRef, truncatedRef, recorderRef, mimeTypeRef, reset = true }) => {
+    if (reset) {
+      chunksRef.current = []
+      bytesRef.current = 0
+      truncatedRef.current = false
+    } else if (truncatedRef.current) {
+      return
+    }
+    if (recorderRef.current?.state === 'recording') {
+      try { recorderRef.current.stop() } catch (_) { }
+    }
+    const mr = createVideoRecorder(stream, preferredTypes)
+    if (mimeTypeRef && (reset || !mimeTypeRef.current)) {
+      mimeTypeRef.current = mr.mimeType || 'video/webm'
+    }
+    mr.ondataavailable = e => {
+      if (e.data.size <= 0) return
+      if (bytesRef.current + e.data.size > MAX_RECORDING_BYTES_PER_STREAM) {
+        truncatedRef.current = true
+        if (mr.state === 'recording') mr.stop()
+        return
+      }
+      bytesRef.current += e.data.size
+      chunksRef.current.push(e.data)
+    }
+    mr.onerror = e => console.error('[VoiceRec] Recorder error:', e)
+    mr.start(5000)
+    recorderRef.current = mr
+  }, [createVideoRecorder])
+
+  // Keep camera video alive throughout the interview; if OS/driver/device temporarily
+  // ends the video track, re-acquire it into a new MediaStream so preview, proctoring,
+  // MediaRecorder, and LiveKit syncTracks() recover automatically without flickering off.
+  const attachVoiceCameraRecovery = useCallback((camStream) => {
+    if (!camStream) return
+    const bindTrack = (targetStream) => {
+      targetStream.getVideoTracks().forEach(track => {
+        if (track._voiceRecoveryAttached || track.readyState === 'ended') return
+        track._voiceRecoveryAttached = true
+        track.onended = async () => {
+          if (
+            isInterviewOverRef.current ||
+            submittingRef.current ||
+            roundRef.current === 'submitting' ||
+            roundRef.current === 'done'
+          ) {
+            return
+          }
+          if (cameraStreamRef.current !== targetStream || cameraRecoveringRef.current) return
+          cameraRecoveringRef.current = true
+          try {
+            const liveAudioTracks = (targetStream.getAudioTracks() || []).filter(t => t.readyState === 'live')
+            const needAudio = liveAudioTracks.length === 0
+            let freshCam = null
+            try {
+              freshCam = await navigator.mediaDevices.getUserMedia({
+                video: { width: { ideal: 960, max: 960 }, height: { ideal: 540, max: 540 }, frameRate: { ideal: 15, max: 15 } },
+                audio: needAudio,
+              })
+            } catch (_) {
+              freshCam = await navigator.mediaDevices.getUserMedia({ video: true, audio: needAudio })
+            }
+
+            if (
+              isInterviewOverRef.current ||
+              submittingRef.current ||
+              roundRef.current === 'submitting' ||
+              roundRef.current === 'done'
+            ) {
+              freshCam.getTracks().forEach(t => t.stop())
+              return
+            }
+
+            const preservedAudio = liveAudioTracks.length > 0 ? liveAudioTracks : freshCam.getAudioTracks()
+            const rebuiltStream = new MediaStream([...freshCam.getVideoTracks(), ...preservedAudio])
+            targetStream.getVideoTracks().forEach(t => {
+              t.onended = null
+              if (t.readyState === 'live') t.stop()
+            })
+            cameraStreamRef.current = rebuiltStream
+
+            if (candidateVideoRef.current) {
+              candidateVideoRef.current.srcObject = rebuiltStream
+              candidateVideoRef.current.muted = true
+              candidateVideoRef.current.play().catch(() => { })
+            }
+
+            const shouldRecord = sessionDetailRef.current?.record_video !== false
+            const isInterviewActive = !['pre_checks', 'intro', 'submitting', 'done'].includes(roundRef.current)
+            if (shouldRecord && isInterviewActive && (!cameraRecorderRef.current || cameraRecorderRef.current.state === 'inactive')) {
+              startVoiceRecorder({
+                stream: rebuiltStream,
+                preferredTypes: ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'],
+                chunksRef: cameraChunksRef,
+                bytesRef: cameraBytesRef,
+                truncatedRef: cameraRecordingTruncatedRef,
+                recorderRef: cameraRecorderRef,
+                mimeTypeRef: cameraMimeTypeRef,
+                reset: false,
+              })
+            }
+
+            bindTrack(rebuiltStream)
+            console.log('[VoiceInterview] Recovered ended camera track and refreshed MediaStream')
+          } catch (err) {
+            console.warn('[VoiceInterview] Camera recovery failed:', err?.message || err)
+          } finally {
+            cameraRecoveringRef.current = false
+          }
+        }
+      })
+    }
+    bindTrack(camStream)
+  }, [startVoiceRecorder])
+
+  const acquireAndAttachScreenStream = useCallback(async ({ resetRecording = true } = {}) => {
+    const shouldRecord = sessionDetailRef.current?.record_video !== false
+    let screenStream = null
+    try {
+      screenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { displaySurface: 'monitor', frameRate: { ideal: 10, max: 15 }, width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 } },
+        audio: true
+      })
+    } catch (_) {
+      screenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false
+      })
+    }
+
+    if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+      await document.documentElement.requestFullscreen().catch(() => { })
+    }
+
+    const videoTrack = screenStream?.getVideoTracks()?.[0]
+    if (!videoTrack) {
+      screenStream?.getTracks().forEach(t => t.stop())
+      throw new Error("Screen sharing is required to proceed.")
+    }
+
+    const settings = videoTrack.getSettings ? videoTrack.getSettings() : {}
+    if (settings.displaySurface && settings.displaySurface !== 'monitor') {
+      screenStream.getTracks().forEach(t => t.stop())
+      throw new Error("Please select 'Entire Screen' when sharing. Window or Tab sharing is not allowed.")
+    }
+
+    // Clear listeners and stop any superseded raw screen share stream before swapping
+    if (rawScreenStreamRef.current && rawScreenStreamRef.current !== screenStream) {
+      rawScreenStreamRef.current.getTracks().forEach(t => {
+        t.onended = null
+        t.stop()
+      })
+    }
+    rawScreenStreamRef.current = screenStream
+
+    videoTrack.onended = () => {
+      if (
+        isInterviewOverRef.current ||
+        submittingRef.current ||
+        roundRef.current === 'submitting' ||
+        roundRef.current === 'done' ||
+        rawScreenStreamRef.current !== screenStream
+      ) {
+        return
+      }
+      screenShareViolationHandlerRef.current?.()
+    }
+
+    const micStream = cameraStreamRef.current
+    if (screenAudioCtxRef.current) {
+      screenAudioCtxRef.current.close().catch(() => { })
+      screenAudioCtxRef.current = null
+    }
+
+    let finalScreenStream = screenStream
+    if (micStream && (micStream.getAudioTracks().length > 0 || screenStream.getAudioTracks().length > 0)) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext
+        const ctx = new AudioCtx()
+        screenAudioCtxRef.current = ctx
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => { })
+        }
+        const dest = ctx.createMediaStreamDestination()
+        micStream.getAudioTracks().filter(t => t.readyState === 'live').forEach(t => {
+          const src = ctx.createMediaStreamSource(new MediaStream([t]))
+          src.connect(dest)
+        })
+        screenStream.getAudioTracks().filter(t => t.readyState === 'live').forEach(t => {
+          const src = ctx.createMediaStreamSource(new MediaStream([t]))
+          src.connect(dest)
+        })
+        finalScreenStream = new MediaStream([...screenStream.getVideoTracks(), ...dest.stream.getAudioTracks()])
+      } catch (audioMixErr) {
+        console.warn('[VoiceInterview] Audio mixing fallback to screenStream:', audioMixErr?.message || audioMixErr)
+        finalScreenStream = screenStream
+      }
+    }
+
+    mediaStreamRef.current = finalScreenStream
+
+    if (shouldRecord) {
+      startVoiceRecorder({
+        stream: finalScreenStream,
+        preferredTypes: [
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp8',
+          'video/webm',
+          'video/mp4',
+        ],
+        chunksRef: recordedChunksRef,
+        bytesRef: recordedBytesRef,
+        truncatedRef: screenRecordingTruncatedRef,
+        recorderRef: mediaRecorderRef,
+        mimeTypeRef: screenMimeTypeRef,
+        reset: resetRecording,
+      })
+    }
+
+    return finalScreenStream
+  }, [startVoiceRecorder])
+
+  const restartVoiceScreenShare = useCallback(async () => {
+    try {
+      await acquireAndAttachScreenStream({ resetRecording: false })
+      setIsRecording(true)
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err?.message || "Please select 'Entire Screen' to continue your interview."
+      }
+    }
+  }, [acquireAndAttachScreenStream])
+
   const startScreenRecording = useCallback(async () => {
     try {
-      // Force fullscreen mode
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen().catch(() => { })
       }
 
       const shouldRecord = sessionDetailRef.current?.record_video !== false
 
-      // 1. Get Screen Stream - Always prompt candidate to share their screen
-      let screenStream = null
-      try {
-        screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { displaySurface: 'monitor', frameRate: 15, width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: true
-        })
-      } catch (err) {
-        // Fallback for browsers with strict getDisplayMedia constraints
-        screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: false
-        })
-      }
-
-      // Re-request fullscreen after the picker closes, as browsers typically exit fullscreen to show the dialog
-      if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-        await document.documentElement.requestFullscreen().catch(() => { })
-      }
-
-      const videoTrack = screenStream?.getVideoTracks()?.[0]
-      if (!videoTrack) {
-        throw new Error("Screen sharing is required to proceed.")
-      }
-
-      const settings = videoTrack.getSettings ? videoTrack.getSettings() : {}
-      if (settings.displaySurface && settings.displaySurface !== 'monitor') {
-        screenStream.getTracks().forEach(t => t.stop())
-        throw new Error("Please select 'Entire Screen' when sharing. Window or Tab sharing is not allowed.")
-      }
-
-      // Detect if user stops screen sharing during the interview
-      videoTrack.onended = () => {
-        logProctoringAlert('screenshare_stopped', 'Candidate stopped screen sharing')
-      }
-
-      // 2. Get Camera & Mic Stream
+      // 1. Get Camera & Mic Stream first so audio mixing can attach cleanly when screen share starts
       let micStream = cameraStreamRef.current
       try {
         if (!micStream || micStream.getTracks().some(t => t.readyState === 'ended')) {
-          micStream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 20 } },
-            audio: true,
-          })
+          try {
+            micStream = await navigator.mediaDevices.getUserMedia({
+              video: { width: { ideal: 960, max: 960 }, height: { ideal: 540, max: 540 }, frameRate: { ideal: 15, max: 15 } },
+              audio: true,
+            })
+          } catch (_) {
+            micStream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: true,
+            })
+          }
           cameraStreamRef.current = micStream
         }
+        attachVoiceCameraRecovery(micStream)
 
         if (shouldRecord) {
-          // Start Camera Recorder
-          const cameraMr = createVideoRecorder(micStream, [
-            'video/webm;codecs=vp8,opus',
-            'video/webm',
-            'video/mp4',
-          ])
-          cameraMimeTypeRef.current = cameraMr.mimeType || 'video/webm'
-          cameraChunksRef.current = []
-          cameraBytesRef.current = 0
-          cameraRecordingTruncatedRef.current = false
-          cameraMr.ondataavailable = e => {
-            if (e.data.size <= 0) return
-            if (cameraBytesRef.current + e.data.size > MAX_RECORDING_BYTES_PER_STREAM) {
-              cameraRecordingTruncatedRef.current = true
-              if (cameraMr.state === 'recording') cameraMr.stop()
-              return
-            }
-            cameraBytesRef.current += e.data.size
-            cameraChunksRef.current.push(e.data)
-          }
-          cameraMr.onerror = e => console.error('[VoiceRec] Camera recorder error:', e)
-          cameraMr.start(5000)
-          cameraRecorderRef.current = cameraMr
+          startVoiceRecorder({
+            stream: micStream,
+            preferredTypes: ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'],
+            chunksRef: cameraChunksRef,
+            bytesRef: cameraBytesRef,
+            truncatedRef: cameraRecordingTruncatedRef,
+            recorderRef: cameraRecorderRef,
+            mimeTypeRef: cameraMimeTypeRef,
+            reset: true,
+          })
         }
 
         // Attach for Proctoring
@@ -967,57 +1163,8 @@ export default function VoiceInterviewPage() {
         console.warn("Could not get camera/mic stream for recording:", err)
       }
 
-      if (shouldRecord) {
-        // 3. Mix audio for Screen Recording (so screen has mic audio too) with safe fallback
-        let screenRecordStream = screenStream
-        if (micStream && (micStream.getAudioTracks().length > 0 || screenStream.getAudioTracks().length > 0)) {
-          try {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext
-            const ctx = new AudioCtx()
-            audioMixerCtxRef.current = ctx
-            if (ctx.state === 'suspended') {
-              await ctx.resume().catch(() => { })
-            }
-            const dest = ctx.createMediaStreamDestination()
-            micStream.getAudioTracks().forEach(t => {
-              const src = ctx.createMediaStreamSource(new MediaStream([t]))
-              src.connect(dest)
-            })
-            screenStream.getAudioTracks().forEach(t => {
-              const src = ctx.createMediaStreamSource(new MediaStream([t]))
-              src.connect(dest)
-            })
-            screenRecordStream = new MediaStream([...screenStream.getVideoTracks(), ...dest.stream.getAudioTracks()])
-          } catch (mixErr) {
-            console.warn('[VoiceRec] Audio mixing unavailable, recording raw screen stream:', mixErr)
-            screenRecordStream = screenStream
-          }
-        }
-        mediaStreamRef.current = screenRecordStream
-        const mr = createVideoRecorder(screenRecordStream, [
-          'video/webm;codecs=vp8,opus',
-          'video/webm;codecs=vp8',
-          'video/webm',
-          'video/mp4',
-        ])
-        screenMimeTypeRef.current = mr.mimeType || 'video/webm'
-        recordedChunksRef.current = []
-        recordedBytesRef.current = 0
-        screenRecordingTruncatedRef.current = false
-        mr.ondataavailable = e => {
-          if (e.data.size <= 0) return
-          if (recordedBytesRef.current + e.data.size > MAX_RECORDING_BYTES_PER_STREAM) {
-            screenRecordingTruncatedRef.current = true
-            if (mr.state === 'recording') mr.stop()
-            return
-          }
-          recordedBytesRef.current += e.data.size
-          recordedChunksRef.current.push(e.data)
-        }
-        mr.onerror = e => console.error('[VoiceRec] Screen recorder error:', e)
-        mr.start(5000)
-        mediaRecorderRef.current = mr
-      }
+      // 2. Get Screen Stream, enforce Entire Screen, mix audio, and start Screen Recorder
+      await acquireAndAttachScreenStream({ resetRecording: true })
 
       setIsRecording(true)
       return true
@@ -1032,7 +1179,7 @@ export default function VoiceInterviewPage() {
       })
       return false
     }
-  }, [createVideoRecorder])
+  }, [acquireAndAttachScreenStream, attachVoiceCameraRecovery, startVoiceRecorder])
 
   const stopAndUploadRecording = useCallback(async (iid) => {
     const screenMr = mediaRecorderRef.current
@@ -1061,16 +1208,25 @@ export default function VoiceInterviewPage() {
       stopRecorderAndFlush(screenMr),
       stopRecorderAndFlush(cameraMr),
     ])
-    mediaStreamRef.current?.getTracks().forEach(t => t.stop())
-    cameraStreamRef.current?.getTracks().forEach(t => t.stop())
-    if (audioMixerCtxRef.current && audioMixerCtxRef.current.state !== 'closed') {
-      audioMixerCtxRef.current.close().catch(() => { })
-      audioMixerCtxRef.current = null
+    rawScreenStreamRef.current?.getTracks().forEach(t => {
+      t.onended = null
+      t.stop()
+    })
+    rawScreenStreamRef.current = null
+    if (screenAudioCtxRef.current) {
+      screenAudioCtxRef.current.close().catch(() => { })
+      screenAudioCtxRef.current = null
     }
+    mediaStreamRef.current?.getTracks().forEach(t => t.stop())
+    cameraStreamRef.current?.getTracks().forEach(t => {
+      t.onended = null
+      t.stop()
+    })
 
-    const uploadRecording = async (chunksRef, bytesRef, type, truncated, recordedMime) => {
+    const uploadRecording = async (chunksRef, bytesRef, type, truncated, recordedMime, progressOffset = 0, progressWeight = 50) => {
       if (!chunksRef.current.length) {
         console.log(`[VoiceRec] No chunks for ${type}, skipping upload.`)
+        setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
         return
       }
       const cleanMime = (recordedMime || 'video/webm').split(';')[0].trim() || 'video/webm'
@@ -1078,6 +1234,7 @@ export default function VoiceInterviewPage() {
       const blob = new Blob(chunksRef.current, { type: cleanMime })
       if (blob.size < 1000) {
         console.warn(`[VoiceRec] ${type} blob too small (${blob.size} bytes), skipping upload.`)
+        setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
         return
       }
 
@@ -1085,30 +1242,54 @@ export default function VoiceInterviewPage() {
 
       let lastError
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const fd = new FormData()
-        fd.append('interview_id', iid)
-        fd.append('link_id', linkId || '')
-        fd.append('recording_type', type)
-        fd.append('recording_upload_id', `${recordingUploadSessionId}-${type}`)
-        fd.append('recording_truncated', String(truncated))
-        fd.append('file', blob, `${type}_recording.${ext}`)
-
-        const controller = new AbortController()
-        const uploadTimeout = setTimeout(() => controller.abort(), 5 * 60 * 1000)
         try {
-          const response = await candidateFetch(`${API_BASE_URL}/upload-full-recording`, {
-            method: 'POST',
-            body: fd,
-            signal: controller.signal,
+          await new Promise((resolve, reject) => {
+            setUploadStatusText(`Securing ${type === 'camera' ? 'camera' : 'screen'} recording (attempt ${attempt + 1}/3)...`)
+            const fd = new FormData()
+            fd.append('interview_id', iid)
+            fd.append('link_id', linkId || '')
+            fd.append('recording_type', type)
+            fd.append('recording_upload_id', `${recordingUploadSessionId}-${type}`)
+            fd.append('recording_truncated', String(truncated))
+            fd.append('file', blob, `${type}_recording.${ext}`)
+
+            const xhr = new XMLHttpRequest()
+            const uploadBase = (API_BASE_URL || '').replace(/\/+$/, '')
+            const uploadUrl = `${uploadBase}/upload-full-recording`
+            xhr.open('POST', uploadUrl, true)
+            xhr.timeout = 5 * 60 * 1000
+
+            const token = getCandidateSessionToken()
+            if (token) {
+              xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+            }
+
+            xhr.upload.onprogress = (e) => {
+              if (e.lengthComputable && e.total > 0) {
+                const fraction = e.loaded / e.total
+                const totalPct = Math.round(progressOffset + fraction * progressWeight)
+                setUploadProgress(Math.min(95, Math.max(5, totalPct)))
+              }
+            }
+
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                let respJson = {}
+                try { respJson = JSON.parse(xhr.responseText || '{}') } catch (_) { }
+                console.log(`[VoiceRec] ${type} upload success | interview_id=${iid} storage=${respJson.storage || 'unknown'}`)
+                chunksRef.current = []
+                bytesRef.current = 0
+                setUploadProgress(prev => Math.max(prev, progressOffset + progressWeight))
+                resolve()
+              } else {
+                reject(new Error(`HTTP ${xhr.status}: ${xhr.responseText || ''}`))
+              }
+            }
+
+            xhr.onerror = () => reject(new Error(`Network error during ${type} recording upload`))
+            xhr.ontimeout = () => reject(new Error(`Upload timeout for ${type} recording`))
+            xhr.send(fd)
           })
-          if (!response.ok) {
-            const errBody = await response.text().catch(() => '')
-            throw new Error(`HTTP ${response.status}: ${errBody}`)
-          }
-          const respJson = await response.json().catch(() => ({}))
-          console.log(`[VoiceRec] ${type} upload success | interview_id=${iid} storage=${respJson.storage || 'unknown'}`)
-          chunksRef.current = []
-          bytesRef.current = 0
           return
         } catch (error) {
           lastError = error
@@ -1116,8 +1297,6 @@ export default function VoiceInterviewPage() {
           if (attempt < 2) {
             await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)))
           }
-        } finally {
-          clearTimeout(uploadTimeout)
         }
       }
       throw lastError
@@ -1131,6 +1310,8 @@ export default function VoiceInterviewPage() {
         'camera',
         cameraRecordingTruncatedRef.current,
         cameraMimeTypeRef.current,
+        5,
+        45,
       )
     } catch (camErr) {
       console.error('[VoiceRec] Camera recording upload failed after retries:', camErr)
@@ -1138,12 +1319,15 @@ export default function VoiceInterviewPage() {
     }
 
     try {
+      setUploadStatusText("Securing screen recording...")
       await uploadRecording(
         recordedChunksRef,
         recordedBytesRef,
         'screen',
         screenRecordingTruncatedRef.current,
         screenMimeTypeRef.current,
+        50,
+        45,
       )
     } catch (scrErr) {
       console.error('[VoiceRec] Screen recording upload failed after retries:', scrErr)
@@ -2549,8 +2733,59 @@ export default function VoiceInterviewPage() {
     })
   }, [linkId])
 
+  const showRestartScreenSharePrompt = useCallback((initialCount, initialHint = '') => {
+    const openPrompt = (count, errorHint = '') => {
+      if (isInterviewOverRef.current || submittingRef.current || roundRef.current === 'submitting' || roundRef.current === 'done') {
+        isScreenShareModalOpenRef.current = false
+        return
+      }
+      const safeHint = errorHint ? String(errorHint).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : ''
+      const hintHtml = safeHint
+        ? `<p style="color:#f59e0b;font-size:13px;margin-top:8px;">${safeHint}</p>`
+        : ''
+
+      Swal.fire({
+        icon: 'warning',
+        title: 'Screen Sharing Stopped',
+        html: `<p>Please restart screen sharing to continue.<br/><span style="color:#ef4444;font-weight:bold">Warning ${count}/3 — Interview will be terminated after 3 violations.</span></p>${hintHtml}`,
+        confirmButtonColor: '#4f46e5',
+        confirmButtonText: 'Restart Screen Share',
+        width: '460px',
+        allowOutsideClick: false,
+        allowEscapeKey: false,
+        customClass: { container: '!z-[99999]' },
+      }).then(async (result) => {
+        if (isInterviewOverRef.current || submittingRef.current || roundRef.current === 'submitting' || roundRef.current === 'done') {
+          isScreenShareModalOpenRef.current = false
+          return
+        }
+        if (result.isConfirmed) {
+          const res = await restartVoiceScreenShare()
+          if (res.ok) {
+            isScreenShareModalOpenRef.current = false
+            return
+          }
+          openPrompt(count, res.error)
+        } else {
+          openPrompt(count)
+        }
+      })
+    }
+    openPrompt(initialCount, initialHint)
+  }, [restartVoiceScreenShare])
+
   // Handle screenshare track ending
   const handleScreenShareViolation = useCallback(() => {
+    if (
+      isInterviewOverRef.current ||
+      submittingRef.current ||
+      roundRef.current === 'submitting' ||
+      roundRef.current === 'done' ||
+      isScreenShareModalOpenRef.current
+    ) {
+      return
+    }
+
     screenShareViolationsRef.current += 1
     const count = screenShareViolationsRef.current
     integrityMetricsRef.current.tabSwitches += 1
@@ -2566,19 +2801,14 @@ export default function VoiceInterviewPage() {
         width: '460px',
         allowOutsideClick: false,
         allowEscapeKey: false,
-      }).then(() => completeInterview({ isTimeout: true, reason: 'Terminated due to screen sharing violations.' }))
-    } else {
-      Swal.fire({
-        icon: 'warning',
-        title: 'Screen Sharing Stopped',
-        html: `<p>Please restart screen sharing to continue.<br/><span style="color:#ef4444;font-weight:bold">Warning ${count}/3 — Interview will be terminated after 3 violations.</span></p>`,
-        confirmButtonColor: '#4f46e5',
-        confirmButtonText: 'I Understand',
-        width: '460px',
-        allowOutsideClick: false,
+        customClass: { container: '!z-[99999]' },
       })
+      completeInterview({ isTimeout: true, reason: 'Terminated due to screen sharing violations.' })
+    } else {
+      isScreenShareModalOpenRef.current = true
+      showRestartScreenSharePrompt(count)
     }
-  }, [logProctoringAlert, completeInterview])
+  }, [logProctoringAlert, completeInterview, showRestartScreenSharePrompt])
 
   // Keep the stable ref in sync
   useEffect(() => {
@@ -3388,8 +3618,12 @@ export default function VoiceInterviewPage() {
             if (document.documentElement.requestFullscreen) {
               document.documentElement.requestFullscreen().catch(() => { })
             }
-            navigator.mediaDevices.getUserMedia({ audio: true, video: true }).then(stream => {
+            navigator.mediaDevices.getUserMedia({
+              audio: true,
+              video: { width: { ideal: 960, max: 960 }, height: { ideal: 540, max: 540 }, frameRate: { ideal: 15, max: 15 } }
+            }).catch(() => navigator.mediaDevices.getUserMedia({ audio: true, video: true })).then(stream => {
               cameraStreamRef.current = stream;
+              attachVoiceCameraRecovery(stream);
               setPermissionsGranted(true);
             }).catch(err => {
               alert("Permissions are required to proceed: " + err.message);

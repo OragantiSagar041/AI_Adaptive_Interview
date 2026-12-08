@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import React, { Suspense, useEffect, useState, useMemo, useCallback } from "react";
 import axios from "axios";
 import { useSelector, useDispatch } from "react-redux";
 import { useNavigate, useOutletContext } from "react-router-dom";
@@ -53,7 +53,7 @@ import Card from "../../components/Card";
 import Button from "../../components/Button";
 import Badge from "../../components/Badge";
 import Input from "../../components/Input";
-import LiveMonitorStreamModal from "../../components/admin/modals/LiveMonitorStreamModal";
+const LiveMonitorStreamModal = React.lazy(() => import("../../components/admin/modals/LiveMonitorStreamModal"));
 
 const Progress = ({ value, className = "", ...props }) => (
   <div className={`overflow-hidden rounded-full bg-slate-200 ${className}`} {...props}>
@@ -1084,148 +1084,17 @@ export default function OverviewDashboardPage(props = {}) {
             }}
           />
         )}
-        <Modal
-          isOpen={analyticsModalOpen}
-          onClose={() => setAnalyticsModalOpen(false)}
-          title="Recruiter & Pipeline Analytics"
-          subtitle="Real-time hiring funnel, completion rates, and AI score breakdown"
-          maxWidth="max-w-3xl"
-          footer={
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setAnalyticsModalOpen(false);
-                  analyticsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-                }}
-              >
-                Jump to Section
-              </Button>
-              <Button size="sm" onClick={() => setAnalyticsModalOpen(false)}>
-                Close
-              </Button>
-            </>
-          }
-        >
-          <div className="space-y-6">
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Completion Rate</div>
-                <div className="mt-1 text-2xl font-bold tabular-nums">{analyticsSummary.completionRate}%</div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  {analyticsSummary.completed} of {analyticsSummary.total} screened
-                </div>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Selection Rate</div>
-                <div className="mt-1 text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-                  {analyticsSummary.selectionRate}%
-                </div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  {analyticsSummary.selected} selected
-                </div>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Average AI Score</div>
-                <div className="mt-1 text-2xl font-bold tabular-nums text-indigo-600 dark:text-indigo-400">
-                  {analyticsSummary.avgScore}%
-                </div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  Across evaluated sessions
-                </div>
-              </div>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Pending Review</div>
-                <div className="mt-1 text-2xl font-bold tabular-nums">{analyticsSummary.pending}</div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  {analyticsSummary.rejected} rejected
-                </div>
-              </div>
-            </div>
-
-            <div className="grid gap-5 md:grid-cols-2">
-              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-4">
-                <h4 className="text-sm font-semibold">Pipeline Funnel</h4>
-                <p className="text-xs text-muted-foreground mb-3">Candidate volume across stages</p>
-                <div className="space-y-2.5">
-                  {pipeline.map((p) => {
-                    const pct = Math.round((p.count / maxPipeline) * 100);
-                    return (
-                      <div key={p.stage} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-medium">{p.stage}</span>
-                          <span className="font-semibold tabular-nums">{p.count.toLocaleString()}</span>
-                        </div>
-                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                          <div
-                            className="h-full rounded-full transition-all"
-                            style={{ width: `${pct}%`, background: p.color }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-4">
-                <h4 className="text-sm font-semibold">AI Score Distribution</h4>
-                <p className="text-xs text-muted-foreground mb-3">
-                  {analyticsSummary.scoredTotal} scored candidate{analyticsSummary.scoredTotal === 1 ? "" : "s"}
-                </p>
-                <div className="space-y-2.5">
-                  {analyticsSummary.scoreBuckets.map((bucket) => {
-                    const pct = analyticsSummary.scoredTotal > 0
-                      ? Math.round((bucket.count / analyticsSummary.scoredTotal) * 100)
-                      : 0;
-                    return (
-                      <div key={bucket.label} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-medium">{bucket.label}</span>
-                          <span className="font-semibold tabular-nums">
-                            {bucket.count} ({pct}%)
-                          </span>
-                        </div>
-                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                          <div className={`h-full rounded-full ${bucket.color}`} style={{ width: `${pct}%` }} />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {analyticsSummary.topRoles.length > 0 && (
-                  <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-700">
-                    <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2">
-                      Top Roles
-                    </h4>
-                    <div className="space-y-1.5">
-                      {analyticsSummary.topRoles.map((r) => (
-                        <div key={r.role} className="flex items-center justify-between text-xs">
-                          <span className="truncate pr-3 font-medium">{r.role}</span>
-                          <span className="shrink-0 text-muted-foreground tabular-nums">
-                            {r.count} candidate{r.count === 1 ? "" : "s"} · Avg {r.avgScore}%
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </Modal>
-
-        {!handleOpenLiveStreamAction && (
-          <LiveMonitorStreamModal
-            isOpen={localLiveOpen}
-            onClose={() => {
-              setLocalLiveOpen(false);
-              setLocalLiveSession(null);
-            }}
-            session={localLiveSession}
-          />
+        {!handleOpenLiveStreamAction && localLiveOpen && (
+          <Suspense fallback={null}>
+            <LiveMonitorStreamModal
+              isOpen={localLiveOpen}
+              onClose={() => {
+                setLocalLiveOpen(false);
+                setLocalLiveSession(null);
+              }}
+              session={localLiveSession}
+            />
+          </Suspense>
         )}
       </main>
     </div>

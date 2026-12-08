@@ -138,6 +138,7 @@ export const useInterviewSecurity = ({
           allowOutsideClick: false,
           allowEscapeKey: false,
           customClass: {
+            container: '!z-[99999]',
             popup: 'border border-white/10 rounded-2xl shadow-2xl z-[99999]',
             title: 'text-xl font-bold text-white',
             htmlContainer: 'text-slate-300 text-sm',
@@ -201,6 +202,7 @@ export const useInterviewSecurity = ({
           allowOutsideClick: false,
           allowEscapeKey: false,
           customClass: {
+            container: '!z-[99999]',
             popup: 'border border-white/10 rounded-2xl shadow-2xl z-[99999]',
             title: 'text-xl font-bold text-white',
             htmlContainer: 'text-slate-300 text-sm',
@@ -387,13 +389,19 @@ export const useInterviewSecurity = ({
       }
     }
 
+    let lastSnapshotAt = 0
     const sendHeartbeat = () => {
       const liveData = liveHeartbeatDataRef.current || {}
       const proctoringStatus = liveData.proctoring_status || {}
       const alertTypes = [proctoringStatus.lastAlertType].filter(Boolean)
+      const nowMs = Date.now()
+      const shouldCaptureSnapshot = nowMs - lastSnapshotAt >= 30000
+      const snapshotPayload = shouldCaptureSnapshot ? captureSnapshot() : null
+      if (snapshotPayload) lastSnapshotAt = nowMs
+
       api.post('/live-heartbeat', {
         link_id: sessionId,
-        snapshot_dataurl: captureSnapshot(),
+        ...(snapshotPayload ? { snapshot_dataurl: snapshotPayload } : {}),
         current_question: liveData.current_question,
         total_questions: liveData.total_questions,
         face_visible: proctoringStatus.faceVisible,

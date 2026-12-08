@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { Suspense, useState, useEffect, useRef } from 'react'
 import { useSelector, useDispatch } from 'react-redux'
 import { useNavigate, useLocation, NavLink, Outlet } from 'react-router-dom'
 import Swal from 'sweetalert2'
@@ -63,8 +63,8 @@ import {
   CandidateScorecardModal,
   LiveResultsModal
 } from '../admin/modals/AdminModals'
-import LiveMonitorStreamModal from '../admin/modals/LiveMonitorStreamModal'
-import MultiCandidateStreamModal from '../admin/modals/MultiCandidateStreamModal'
+const LiveMonitorStreamModal = React.lazy(() => import('../admin/modals/LiveMonitorStreamModal'))
+const MultiCandidateStreamModal = React.lazy(() => import('../admin/modals/MultiCandidateStreamModal'))
 import axios from 'axios'
 import { getNotifications, markNotificationAsRead, markAllNotificationsAsRead } from '../../utils/api'
 
@@ -85,7 +85,7 @@ export const superAdminNavItems = [
 ]
 
 import { setSelectedCandidate, setLiveResultsModalOpen, handleUpdateDecision } from '../../store/slices/interviewSlice'
-import { loadSuperAdminDashboard, setSelectedAdminFilter, updateLiveSnapshot } from '../../store/slices/dashboardSlice'
+import { loadSuperAdminDashboard, loadLiveSessions, setSelectedAdminFilter, updateLiveSnapshot } from '../../store/slices/dashboardSlice'
 
 function hexToRgba(hex, alpha) {
   const cleanHex = hex.replace('#', '')
@@ -114,6 +114,7 @@ export default function SuperAdminLayout() {
   const ongoingSpeakingCount = useSelector(state => state.dashboard.ongoingSpeakingCount)
   const ongoingCodingCount = useSelector(state => state.dashboard.ongoingCodingCount)
   const liveSessions = useSelector(state => state.dashboard.liveSessions)
+  const needsLiveSessionsRefresh = useSelector(state => state.dashboard.needsLiveSessionsRefresh)
   const liveResultsModalOpen = useSelector(state => state.interview.liveResultsModalOpen)
   const selectedCandidate = useSelector(state => state.interview.selectedCandidate)
   const candidateDetail = useSelector(state => state.interview.candidateDetail)
@@ -397,6 +398,26 @@ export default function SuperAdminLayout() {
       ws.close()
     }
   }, [dispatch, token, selectedAdminFilter])
+
+  // Immediately refresh live sessions when a newly joined candidate appears or Live Modals are open
+  useEffect(() => {
+    if (!token || !needsLiveSessionsRefresh) return
+    const timer = setTimeout(() => {
+      dispatch(loadLiveSessions(selectedAdminFilter))
+    }, 800)
+    return () => clearTimeout(timer)
+  }, [dispatch, token, selectedAdminFilter, needsLiveSessionsRefresh])
+
+  useEffect(() => {
+    if (!token || (!liveResultsModalOpen && !isMultiLiveStreamOpen)) return
+    dispatch(loadLiveSessions(selectedAdminFilter))
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        dispatch(loadLiveSessions(selectedAdminFilter))
+      }
+    }, 10000)
+    return () => clearInterval(interval)
+  }, [dispatch, token, selectedAdminFilter, liveResultsModalOpen, isMultiLiveStreamOpen])
 
   // Fetch subscription plans on mount
   useEffect(() => {
@@ -960,7 +981,7 @@ export default function SuperAdminLayout() {
                       </button>
                     </div>
                   ) : (
-                    <Outlet context={{ handleOpenLiveStreamAction }} />
+                    <Outlet context={{ handleOpenLiveStreamAction, handleOpenMultiLiveStreamAction: () => setIsMultiLiveStreamOpen(true) }} />
                   )}
               </div>
             </div>
@@ -1091,25 +1112,33 @@ export default function SuperAdminLayout() {
           handleOpenMultiLiveStream={() => setIsMultiLiveStreamOpen(true)}
         />
 
-        <LiveMonitorStreamModal
-          isOpen={isLiveStreamOpen}
-          onClose={() => {
-            setIsLiveStreamOpen(false)
-            setLiveStreamSession(null)
-          }}
-          session={liveStreamSession}
-        />
+        {isLiveStreamOpen && (
+          <Suspense fallback={null}>
+            <LiveMonitorStreamModal
+              isOpen={isLiveStreamOpen}
+              onClose={() => {
+                setIsLiveStreamOpen(false)
+                setLiveStreamSession(null)
+              }}
+              session={liveStreamSession}
+            />
+          </Suspense>
+        )}
 
-        <MultiCandidateStreamModal
-          isOpen={isMultiLiveStreamOpen}
-          onClose={() => setIsMultiLiveStreamOpen(false)}
-          sessions={liveSessions}
-          onSelectCandidate={(selectedCandidate) => {
-            setIsMultiLiveStreamOpen(false)
-            setLiveStreamSession(selectedCandidate)
-            setIsLiveStreamOpen(true)
-          }}
-        />
+        {isMultiLiveStreamOpen && (
+          <Suspense fallback={null}>
+            <MultiCandidateStreamModal
+              isOpen={isMultiLiveStreamOpen}
+              onClose={() => setIsMultiLiveStreamOpen(false)}
+              sessions={liveSessions}
+              onSelectCandidate={(selectedCandidate) => {
+                setIsMultiLiveStreamOpen(false)
+                setLiveStreamSession(selectedCandidate)
+                setIsLiveStreamOpen(true)
+              }}
+            />
+          </Suspense>
+        )}
 
         {/* Global Copilot */}
         <AdminCopilot />

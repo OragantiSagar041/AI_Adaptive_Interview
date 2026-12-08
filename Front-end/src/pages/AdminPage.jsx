@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { Suspense, useState, useEffect } from 'react'
 import { useNavigate, Navigate, useSearchParams, useLocation, Outlet } from 'react-router-dom'
 import { ChevronDown, RefreshCw, X, FileText, BarChart, Download, Search, CheckCircle, Video, Play, Mail, Filter, Info, Share2, Copy } from 'lucide-react'
 import Swal from 'sweetalert2'
@@ -8,8 +8,8 @@ import axios from 'axios'
 import AdminLayout from '../components/admin/AdminLayout'
 import ProfileSettings from '../components/admin/ProfileSettings'
 import { CandidateScorecardModal, LiveResultsModal, RequestCreditsModal, UpgradePlansModal } from '../components/admin/modals/AdminModals'
-import LiveMonitorStreamModal from '../components/admin/modals/LiveMonitorStreamModal'
-import MultiCandidateStreamModal from '../components/admin/modals/MultiCandidateStreamModal'
+const LiveMonitorStreamModal = React.lazy(() => import('../components/admin/modals/LiveMonitorStreamModal'))
+const MultiCandidateStreamModal = React.lazy(() => import('../components/admin/modals/MultiCandidateStreamModal'))
 import { getComputedStatus } from '../utils/adminFormatters'
 
 import OverviewDashboardPage from './admin/OverviewDashboardPage'
@@ -19,7 +19,7 @@ import CreateInterviewPage from './admin/CreateInterviewPage'
 
 import { logout, updateCredits, loadAdminProfile } from '../store/slices/authSlice'
 import { persistor } from '../store/store'
-import { loadDashboardData } from '../store/slices/dashboardSlice'
+import { loadDashboardData, loadLiveSessions } from '../store/slices/dashboardSlice'
 import {
   setSearchTerm,
   setStartDate,
@@ -354,6 +354,18 @@ export default function AdminPage({ role: initialRole = 'admin' }) {
 
     return () => clearInterval(statsInterval)
   }, [dispatch, token, selectedAdminId])
+
+  // Immediate live candidate list sync whenever Live Results or Multi-Stream Grid is open
+  useEffect(() => {
+    if (!token || (!liveResultsModalOpen && !isMultiLiveStreamOpen)) return
+    dispatch(loadLiveSessions(selectedAdminId))
+    const liveInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        dispatch(loadLiveSessions(selectedAdminId))
+      }
+    }, 10000)
+    return () => clearInterval(liveInterval)
+  }, [dispatch, token, selectedAdminId, liveResultsModalOpen, isMultiLiveStreamOpen])
 
   useEffect(() => {
     if (!token || (adminUser?.role !== 'superadmin' && role !== 'superadmin')) return
@@ -1278,25 +1290,33 @@ export default function AdminPage({ role: initialRole = 'admin' }) {
         handleOpenMultiLiveStream={() => setIsMultiLiveStreamOpen(true)}
       />
 
-      <LiveMonitorStreamModal
-        isOpen={isLiveStreamOpen}
-        onClose={() => {
-          setIsLiveStreamOpen(false)
-          setLiveStreamSession(null)
-        }}
-        session={liveStreamSession}
-      />
+      {isLiveStreamOpen && (
+        <Suspense fallback={null}>
+          <LiveMonitorStreamModal
+            isOpen={isLiveStreamOpen}
+            onClose={() => {
+              setIsLiveStreamOpen(false)
+              setLiveStreamSession(null)
+            }}
+            session={liveStreamSession}
+          />
+        </Suspense>
+      )}
 
-      <MultiCandidateStreamModal
-        isOpen={isMultiLiveStreamOpen}
-        onClose={() => setIsMultiLiveStreamOpen(false)}
-        sessions={liveSessions}
-        onSelectCandidate={(selectedCandidate) => {
-          setIsMultiLiveStreamOpen(false)
-          setLiveStreamSession(selectedCandidate)
-          setIsLiveStreamOpen(true)
-        }}
-      />
+      {isMultiLiveStreamOpen && (
+        <Suspense fallback={null}>
+          <MultiCandidateStreamModal
+            isOpen={isMultiLiveStreamOpen}
+            onClose={() => setIsMultiLiveStreamOpen(false)}
+            sessions={liveSessions}
+            onSelectCandidate={(selectedCandidate) => {
+              setIsMultiLiveStreamOpen(false)
+              setLiveStreamSession(selectedCandidate)
+              setIsLiveStreamOpen(true)
+            }}
+          />
+        </Suspense>
+      )}
     </>
   )
 }

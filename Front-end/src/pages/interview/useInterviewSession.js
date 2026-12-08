@@ -143,6 +143,8 @@ export const useInterviewSession = (sessionId, interviewType, startRoundTwo) => 
     candidateNameRef,
     interviewLanguageRef,
     handleScreenShareStop: () => securityRef.current?.handleScreenShareStop(),
+    onScreenShareRestarted: () => securityRef.current?.setScreenShareWarning?.(false),
+    isSubmittingRef,
     formatCandidateName,
     setTranscriptionText,
     startOrRestartSpeechRecognition: () => startOrRestartSpeechRecognitionRef.current?.(),
@@ -2223,6 +2225,7 @@ export const useInterviewSession = (sessionId, interviewType, startRoundTwo) => 
           formData.append('recording_upload_id', uploadId)
 
           const xhr = new XMLHttpRequest()
+          console.log(`[REC_TRACE] Initiating XHR POST ${uploadUrl} for ${type} (interview_id: ${iid}, link_id: ${sessionId})`)
           xhr.open('POST', uploadUrl, true)
           xhr.timeout = 5 * 60 * 1000
           const token = monitoringTokenRef.current || monitoringToken || getCandidateSessionToken()
@@ -2233,11 +2236,12 @@ export const useInterviewSession = (sessionId, interviewType, startRoundTwo) => 
           }
 
           xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
-              const percent = Math.floor((e.loaded / e.total) * 100)
-              if (type === 'camera' || cameraChunksCount === 0) {
-                setUploadPercentage(percent)
-              }
+            if (e.lengthComputable && e.total > 0) {
+              const hasBoth = cameraChunksCount > 0 && screenChunksCount > 0
+              const base = hasBoth ? (type === 'camera' ? 10 : 50) : 10
+              const weight = hasBoth ? 40 : 82
+              const percent = Math.floor(base + (e.loaded / e.total) * weight)
+              setUploadPercentage(Math.min(92, percent))
             }
           }
 

@@ -40,6 +40,7 @@ from app.routes.credits import router as credits_router
 from app.routes.demo import router as demo_router
 from app.routes.interview import router as interview_router
 from app.routes.jobs import router as jobs_router
+from app.routes.livekit_routes import router as livekit_router
 from app.routes.master import router as master_router
 from app.routes.master_admins import router as master_admins_router
 from app.routes.notes_superadmin2 import router as notes_superadmin2_router
@@ -334,8 +335,55 @@ app.include_router(translation_router)
 # Subscription Management — dedicated modular router
 from app.routes.subscription import router as subscription_router
 from app.routes.subscription import router_superadmin as subscription_superadmin_router
+<<<<<<< HEAD
 app.include_router(subscription_router)
 app.include_router(subscription_superadmin_router)
+=======
+
+# --- Routers ---
+# Mount routers with both default and /api prefixes so all routes are reachable
+# whether requested locally or via reverse proxy in production (e.g. AWS ALB).
+_dual_prefix_routers = [
+    admin_dashboard_router,
+    ai_calls_router,
+    auth_router,
+    candidates_router,
+    coding_chat_router,
+    credits_router,
+    demo_router,
+    interview_router,
+    jobs_router,
+    livekit_router,
+    master_router,
+    master_admins_router,
+    notes_superadmin2_router,
+    notifications_router,
+    payments_router,
+    session_complete_router,
+    superadmin_router,
+    voice_tts_router,
+    ws_dashboard_router,
+    debug_router,
+    plans_router,
+    conversation_flow_router,
+    omni_sync_router,
+    transcription.router,
+    voice_routes.router,
+    translation_router,
+    subscription_router,
+    subscription_superadmin_router,
+]
+
+for _r in _dual_prefix_routers:
+    app.include_router(_r)
+    if not getattr(_r, "prefix", "").startswith("/api"):
+        app.include_router(_r, prefix="/api")
+
+app.include_router(projects_router, prefix="/api/projects", tags=["Projects"])
+app.include_router(projects_router, prefix="/projects", tags=["Projects"])
+app.include_router(platform_router, prefix="/api/platform", tags=["Platform Settings"])
+app.include_router(platform_router, prefix="/platform", tags=["Platform Settings"])
+>>>>>>> ceefccfef9133071e1d2269c62edd671c45d7df4
 
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError

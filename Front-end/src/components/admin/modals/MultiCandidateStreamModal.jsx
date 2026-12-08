@@ -1,13 +1,19 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react'
-import { Activity, AlertTriangle, Camera, Mic, RefreshCw, Maximize2 } from 'lucide-react'
-import Modal from '../../Modal'
-import { API_BASE_URL } from '../../../apiConfig'
-import { getIceServers, initIceServers } from '../../../utils/webrtcConfig'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Activity,
+  AlertTriangle,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  Maximize2,
+  Mic,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+} from 'lucide-react'
 import { useSelector } from 'react-redux'
-
-const MAX_CANDIDATES = 8
-const HEALTH_INTERVAL_MS = 2000
-const TELEMETRY_TIMEOUT_MS = 15000
+import Modal from '../../Modal'
+import { connectLiveKitViewer } from '../../../utils/livekitSubscriber'
 
 function sessionLinkId(session) {
   return typeof session === 'string'
@@ -23,315 +29,44 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
   const [retryTrigger, setRetryTrigger] = useState(0)
 
   const videoRef = useRef(null)
-  const wsRef = useRef(null)
-  const pcRef = useRef(null)
-  const mountedRef = useRef(false)
-  const lastTelemetryAtRef = useRef(0)
-  const lastBytesRef = useRef(null)
-  const frozenSamplesRef = useRef(0)
-  const issueRef = useRef(false)
-  const pendingIceCandidatesRef = useRef([])
-  const adminIdRef = useRef('')
-  const streamTimeoutRef = useRef(null)
-  const heartbeatTimerRef = useRef(null)
-  const reconnectTimerRef = useRef(null)
-  const statusRef = useRef(status)
+
+  const linkId = sessionLinkId(session)
 
   useEffect(() => {
-    statusRef.current = status
-  }, [status])
-
-  useEffect(() => {
-    const linkId = sessionLinkId(session)
     if (!linkId || !token) return undefined
-    mountedRef.current = true
-    let disposed = false
 
-    const base = API_BASE_URL.replace(/\/$/, '')
-    const adminId = `grid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-    adminIdRef.current = adminId
+    setStatus('connecting')
+    setNetworkIssue(false)
 
-    const wsUrl = `${base.replace(/^https?/, value => value === 'https' ? 'wss' : 'ws')}/ws/webrtc/admin/${linkId}?token=${encodeURIComponent(token)}&admin_id=${adminId}`
-    const ws = new WebSocket(wsUrl)
-    wsRef.current = ws
-
-    const setIssue = value => {
-      if (issueRef.current !== value) {
-        issueRef.current = value
-        if (mountedRef.current) setNetworkIssue(value)
-      }
-    }
-
-    const closePc = () => {
-      clearTimeout(streamTimeoutRef.current)
-      pendingIceCandidatesRef.current = []
-      if (pcRef.current) {
-        try { pcRef.current.close() } catch (_) {}
-        pcRef.current = null
-      }
-    }
-
-    const updateStreamFromReceivers = () => {
-      const pc = pcRef.current
-      if (!pc) return
-
-      const isConnected = pc.connectionState === 'connected'
-      const receiverTracks = pc.getReceivers()
-        .map(r => r.track)
-        .filter(t => t && t.readyState === 'live')
-
-      if (receiverTracks.length === 0) return
-
-      const nextStream = new MediaStream(receiverTracks)
-      if (mountedRef.current) {
+    const disconnect = connectLiveKitViewer({
+      linkId,
+      authToken: token,
+      role: 'admin',
+      tier: 'low', // 360p/15fps camera-only simulcast layer
+      onStatusChange: (nextStatus) => setStatus(nextStatus),
+      onTracksChange: ({ cameraStream, stream: combined }) => {
+        const nextStream = cameraStream || combined || null
         setStream(nextStream)
-        if (isConnected) {
-          setStatus('streaming')
-          setIssue(false)
-        }
-      }
-    }
-
-    const sendOffer = async () => {
-      if (!mountedRef.current || ws.readyState !== WebSocket.OPEN) return
-
-      closePc()
-
-      try {
-        await initIceServers()
-        const pc = new RTCPeerConnection({ iceServers: getIceServers() })
-        console.log('[MultiCandidateStream] RTCPeerConnection created with', getIceServers().length, 'ICE servers')
-        pcRef.current = pc
-
-        // Low Layer Grid Optimization:
-        // In the thumbnail grid, only request 1 video transceiver (camera feed).
-        // Screen share and audio tracks are omitted in grid mode to eliminate decoder contention
-        // and cut network downlink consumption by >90% (360p @ 15 FPS / ~200 kbps).
-        pc.addTransceiver('video', { direction: 'recvonly' })
-
-        pc.onicecandidate = event => {
-          if (event.candidate && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({
-              type: 'webrtc_ice_candidate',
-              candidate: event.candidate,
-              admin_id: adminIdRef.current,
-              stream_tier: 'low'
-            }))
-          }
-        }
-
-        pc.ontrack = (event) => {
-          console.log('[MultiCandidateStream] Remote track received:', event.track?.kind)
-          if (event.track) {
-            event.track.onunmute = () => {
-              console.log('[MultiCandidateStream] Remote track unmuted')
-              updateStreamFromReceivers()
-            }
-          }
-          updateStreamFromReceivers()
-          clearTimeout(streamTimeoutRef.current)
-          if (mountedRef.current) {
-            setStatus('streaming')
-            setIssue(false)
-          }
-        }
-
-        pc.onconnectionstatechange = () => {
-          if (!mountedRef.current) return
-          console.log('[MultiCandidateStream] PC state:', pc.connectionState)
-          if (pc.connectionState === 'connected') {
-            updateStreamFromReceivers()
-            setStatus('streaming')
-            setIssue(false)
-          } else if (['failed', 'closed'].includes(pc.connectionState)) {
-            setStatus('disconnected')
-            setIssue(true)
-          }
-        }
-
-        const offer = await pc.createOffer()
-        await pc.setLocalDescription(offer)
-
-        ws.send(JSON.stringify({
-          type: 'webrtc_offer',
-          sdp: offer,
-          admin_id: adminIdRef.current,
-          stream_tier: 'low'
-        }))
-
-        // Auto-retry offer after 25s if stream has not begun flowing and candidate is not waiting
-        clearTimeout(streamTimeoutRef.current)
-        streamTimeoutRef.current = setTimeout(() => {
-          if (mountedRef.current && statusRef.current !== 'streaming' && statusRef.current !== 'waiting_tracks') {
-            console.warn('[MultiCandidateStream] No stream in 25s - retrying offer for', linkId)
-            if (wsRef.current?.readyState === WebSocket.OPEN) {
-              sendOffer()
-            }
-          }
-        }, 25000)
-
-      } catch (err) {
-        console.warn('[MultiCandidateStream] Failed to create/set offer:', err)
-      }
-    }
-
-    ws.onopen = () => {
-      console.log('[MultiCandidateStream] WS connected for session', linkId)
-      clearInterval(heartbeatTimerRef.current)
-      heartbeatTimerRef.current = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping' }))
-        }
-      }, 15000)
-      sendOffer()
-    }
-
-    ws.onmessage = async event => {
-      try {
-        const message = JSON.parse(event.data)
-        if (message.type === 'pong' || message.type === 'ping') return
-
-        // Strictly ignore SDP answers / ICE meant for other admin instances / tabs
-        if (message.target_admin_id && adminIdRef.current && message.target_admin_id !== adminIdRef.current) {
-          return
-        }
-
-        if (message.type === 'telemetry') {
-          lastTelemetryAtRef.current = Date.now()
-          setTelemetry(message.data || {})
-          setIssue(false)
-        } else if (message.type === 'candidate_connected') {
-          console.log('[MultiCandidateStream] Candidate connected/ready, refreshing offer for', linkId)
-          if (mountedRef.current && ws.readyState === WebSocket.OPEN && statusRef.current !== 'streaming') {
-            sendOffer()
-          }
-        } else if (message.type === 'candidate_not_ready') {
-          clearTimeout(streamTimeoutRef.current)
-          setStatus('waiting_tracks')
-        } else if (message.type === 'candidate_disconnected') {
-          clearTimeout(streamTimeoutRef.current)
-          if (!pcRef.current || pcRef.current.connectionState !== 'connected') {
-            setStatus('disconnected')
-            setIssue(true)
-          }
-        } else if (message.type === 'webrtc_answer' && pcRef.current) {
-          const pc = pcRef.current
-          if (pc.signalingState !== 'stable') {
-            await pc.setRemoteDescription(new RTCSessionDescription(message.sdp))
-            const queued = pendingIceCandidatesRef.current || []
-            pendingIceCandidatesRef.current = []
-            for (const cand of queued) {
-              try { await pc.addIceCandidate(new RTCIceCandidate(cand)) } catch (_) {}
-            }
-          }
-          // Attach onunmute listeners to all receiver tracks
-          pc.getReceivers().forEach(r => {
-            if (r.track) {
-              r.track.onunmute = () => updateStreamFromReceivers()
-            }
-          })
-          updateStreamFromReceivers()
-        } else if (message.type === 'webrtc_ice_candidate' && pcRef.current) {
-          const pc = pcRef.current
-          if (pc.remoteDescription && pc.remoteDescription.type) {
-            try {
-              await pc.addIceCandidate(new RTCIceCandidate(message.candidate))
-            } catch (_) {}
-          } else {
-            if (!pendingIceCandidatesRef.current) pendingIceCandidatesRef.current = []
-            pendingIceCandidatesRef.current.push(message.candidate)
-          }
-        }
-      } catch (error) {
-        console.warn('[MultiCandidateMonitor] WebRTC message error', error)
-      }
-    }
-
-    ws.onerror = () => setIssue(true)
-    ws.onclose = (e) => {
-      console.log(`[MultiCandidateStream] WS closed (${e.code}) for session`, linkId)
-      clearInterval(heartbeatTimerRef.current)
-      clearTimeout(streamTimeoutRef.current)
-      if (disposed) return
-      if (mountedRef.current) {
-        setStatus('disconnected')
-        setIssue(true)
-        // Auto-reconnect after 4s (unless permanently closed with policy code 1008)
-        if (e.code !== 1008) {
-          reconnectTimerRef.current = setTimeout(() => {
-            if (mountedRef.current) {
-              setRetryTrigger(c => c + 1)
-            }
-          }, 4000)
-        }
-      }
-    }
-
-    // Auto-recover stream when admin switches back to the tab/window
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && mountedRef.current) {
-        if (wsRef.current?.readyState !== WebSocket.OPEN) {
-          setRetryTrigger(c => c + 1)
-        } else if (statusRef.current !== 'streaming' && statusRef.current !== 'waiting_tracks' && statusRef.current !== 'connecting') {
-          sendOffer()
-        }
-      }
-    }
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-    window.addEventListener('focus', handleVisibilityChange)
-
-    const healthTimer = setInterval(async () => {
-      const pc = pcRef.current
-      if (!pc || !mountedRef.current) return
-      const iceDown = ['disconnected', 'failed', 'closed'].includes(pc.iceConnectionState)
-      const telemetryStale = lastTelemetryAtRef.current > 0 && Date.now() - lastTelemetryAtRef.current > TELEMETRY_TIMEOUT_MS
-      let frozen = false
-      try {
-        const stats = await pc.getStats()
-        let bytes = 0
-        let decoded = 0
-        stats.forEach(report => {
-          if (report.type === 'inbound-rtp' && report.kind === 'video') {
-            bytes += report.bytesReceived || 0
-            decoded += report.framesDecoded || 0
-          }
-        })
-        if (bytes > 0) {
-          frozen = lastBytesRef.current !== null && lastBytesRef.current === bytes
-          frozenSamplesRef.current = frozen ? frozenSamplesRef.current + 1 : 0
-          lastBytesRef.current = bytes
-        } else {
-          frozenSamplesRef.current = 0
-          lastBytesRef.current = null
-        }
-      } catch { /* ICE state and telemetry remain valid fallbacks. */ }
-      const sustainedStall = frozenSamplesRef.current >= 8 && pc.iceConnectionState !== 'connected'
-      setIssue(iceDown || (sustainedStall && telemetryStale))
-    }, HEALTH_INTERVAL_MS)
+      },
+      onTelemetry: (data) => setTelemetry(data),
+      onNetworkIssueChange: (hasIssue) => setNetworkIssue(Boolean(hasIssue)),
+    })
 
     return () => {
-      disposed = true
-      mountedRef.current = false
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
-      window.removeEventListener('focus', handleVisibilityChange)
-      clearInterval(healthTimer)
-      clearInterval(heartbeatTimerRef.current)
-      clearTimeout(streamTimeoutRef.current)
-      clearTimeout(reconnectTimerRef.current)
-      closePc()
-      if (wsRef.current) {
-        try { wsRef.current.close() } catch (_) {}
-      }
+      disconnect()
       setStream(null)
     }
-  }, [sessionLinkId(session), token, retryTrigger])
+  }, [linkId, token, retryTrigger])
 
   useEffect(() => {
     if (videoRef.current && stream) {
       if (videoRef.current.srcObject !== stream) {
         videoRef.current.srcObject = stream
+        videoRef.current.muted = true
         videoRef.current.play().catch(() => {})
       }
+    } else if (videoRef.current && !stream) {
+      videoRef.current.srcObject = null
     }
   }, [stream])
 
@@ -339,9 +74,8 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
     e.stopPropagation()
     setStatus('connecting')
     setNetworkIssue(false)
-    setTelemetry(null)
     setStream(null)
-    setRetryTrigger(c => c + 1)
+    setRetryTrigger((c) => c + 1)
   }
 
   const handleCardClick = () => {
@@ -349,6 +83,11 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
       onSelectCandidate(session)
     }
   }
+
+  const activeAlerts = telemetry?.proctoring_alerts ?? session?.proctoring_alerts ?? 0
+  const audioLevel = telemetry?.audio_level ?? session?.audio_level ?? 0
+  const roundType = telemetry?.round_type ?? session?.round_type ?? 'Interview'
+  const currentQ = telemetry?.current_question ?? session?.current_question ?? '-'
 
   const statusBadge = () => {
     if (status === 'streaming' && !networkIssue) {
@@ -366,6 +105,7 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
   const placeholderText = () => {
     if (status === 'waiting_tracks') return 'Candidate camera initializing...'
     if (status === 'disconnected') return 'Connection lost (reconnecting...)'
+    if (status === 'error') return 'Unable to connect to stream'
     return 'Connecting stream...'
   }
 
@@ -373,7 +113,9 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
     <div
       onClick={handleCardClick}
       title="Click to inspect candidate in full 720p HD"
-      className="group relative overflow-hidden rounded-xl border border-slate-700/80 bg-slate-900 aspect-video cursor-pointer transition-all duration-200 hover:border-indigo-500 hover:shadow-lg hover:shadow-indigo-500/20 hover:scale-[1.01]"
+      className={`group relative overflow-hidden rounded-xl border bg-slate-900 aspect-video cursor-pointer transition-all duration-200 hover:border-indigo-500 hover:shadow-lg hover:shadow-indigo-500/20 hover:scale-[1.01] ${
+        activeAlerts > 0 ? 'border-rose-500/80 ring-1 ring-rose-500/40' : 'border-slate-700/80'
+      }`}
     >
       <video
         ref={videoRef}
@@ -383,25 +125,33 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
         className={`h-full w-full object-cover transition-opacity duration-300 ${networkIssue ? 'opacity-40 grayscale' : ''}`}
       />
 
-      {/* Low-tier layer badge */}
-      <div className="absolute left-2 top-2 z-10 flex items-center gap-1 rounded bg-black/60 backdrop-blur-sm px-1.5 py-0.5 text-[9px] font-medium text-slate-300 border border-white/10">
-        <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
-        <span>360p · 15 FPS</span>
+      {/* Low-tier layer badge + Alert badge */}
+      <div className="absolute left-2 top-2 z-10 flex items-center gap-1.5">
+        <div className="flex items-center gap-1 rounded bg-black/60 backdrop-blur-sm px-1.5 py-0.5 text-[9px] font-medium text-slate-300 border border-white/10">
+          <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
+          <span>180p · SFU</span>
+        </div>
+        {activeAlerts > 0 && (
+          <div className="flex items-center gap-1 rounded bg-rose-600/90 backdrop-blur-sm px-1.5 py-0.5 text-[9px] font-bold text-white border border-rose-400/40">
+            <ShieldAlert size={9} />
+            <span>{activeAlerts}</span>
+          </div>
+        )}
       </div>
 
       {/* Hover prompt to escalate to 720p LiveMonitorStreamModal */}
       <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-indigo-950/60 opacity-0 group-hover:opacity-100 transition-opacity duration-200 backdrop-blur-[2px]">
         <div className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white shadow-md">
           <Maximize2 size={13} />
-          <span>Inspect in HD (720p)</span>
+          <span>Inspect in HD (540p)</span>
         </div>
-        <span className="mt-1 text-[10px] text-indigo-200 font-medium">Dual camera + screen & audio</span>
+        <span className="mt-1 text-[10px] text-indigo-200 font-medium">Camera / screen switch & live audio</span>
       </div>
 
       {!stream && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-400">
           <Activity size={24} className="animate-pulse text-indigo-400" />
-          <span className="text-xs">{placeholderText()}</span>
+          <span className="text-xs px-3 text-center">{placeholderText()}</span>
         </div>
       )}
 
@@ -418,19 +168,19 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
         <div className="min-w-0 pr-2">
           <div className="truncate text-xs font-semibold">{session?.candidate_name || 'Candidate'}</div>
           <div className="truncate text-[10px] text-slate-300">
-            {telemetry?.round_type || 'Interview'} · Q{telemetry?.current_question || '-'}
+            {roundType} · Q{currentQ}
           </div>
         </div>
         <div className="flex items-center gap-2 text-[10px] shrink-0">
           {statusBadge()}
           <span className="flex items-center gap-0.5 text-slate-300 bg-white/10 px-1.5 py-0.5 rounded">
-            <Mic size={10} className={telemetry?.audio_level > 5 ? 'text-emerald-400' : 'text-slate-400'} />
-            {Math.round(telemetry?.audio_level || 0)}%
+            <Mic size={10} className={audioLevel > 5 ? 'text-emerald-400' : 'text-slate-400'} />
+            {Math.round(audioLevel)}%
           </span>
         </div>
       </div>
 
-      {(networkIssue || status === 'disconnected') && (
+      {(networkIssue || status === 'disconnected' || status === 'error') && (
         <button
           type="button"
           onClick={retry}
@@ -445,8 +195,72 @@ function CandidateStreamCard({ session, token, onSelectCandidate }) {
 }
 
 export default function MultiCandidateStreamModal({ isOpen, onClose, sessions = [], onSelectCandidate }) {
-  const token = useSelector(state => state.auth.token)
-  const candidates = sessions.filter(session => session?.online).slice(0, MAX_CANDIDATES)
+  const token = useSelector((state) => state.auth.token)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [alertsFirst, setAlertsFirst] = useState(true)
+  const [alertsOnly, setAlertsOnly] = useState(false)
+  const [pageSize, setPageSize] = useState(8)
+  const [currentPage, setCurrentPage] = useState(1)
+
+  const onlineCandidates = useMemo(() => {
+    const base = Array.isArray(sessions) ? sessions.filter((s) => s?.online) : []
+    const q = searchQuery.trim().toLowerCase()
+
+    let filtered = base.filter((s) => {
+      if (alertsOnly && !(s.proctoring_alerts > 0 || s.phone_detected || s.multi_face || s.eye_contact_lost)) {
+        return false
+      }
+      if (!q) return true
+      return (
+        (s.candidate_name || '').toLowerCase().includes(q) ||
+        (s.candidate_email || '').toLowerCase().includes(q) ||
+        (s.interview_title || '').toLowerCase().includes(q)
+      )
+    })
+
+    if (alertsFirst) {
+      filtered = [...filtered].sort((a, b) => {
+        const scoreA =
+          (a.proctoring_alerts || 0) * 10 +
+          (a.phone_detected ? 50 : 0) +
+          (a.multi_face ? 40 : 0) +
+          (a.eye_contact_lost ? 10 : 0)
+        const scoreB =
+          (b.proctoring_alerts || 0) * 10 +
+          (b.phone_detected ? 50 : 0) +
+          (b.multi_face ? 40 : 0) +
+          (b.eye_contact_lost ? 10 : 0)
+        return scoreB - scoreA
+      })
+    }
+
+    return filtered
+  }, [sessions, searchQuery, alertsFirst, alertsOnly])
+
+  const totalPages = Math.max(1, Math.ceil(onlineCandidates.length / pageSize))
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages)
+    }
+  }, [currentPage, totalPages])
+
+  useEffect(() => {
+    if (!isOpen) {
+      setCurrentPage(1)
+      setSearchQuery('')
+    }
+  }, [isOpen])
+
+  const paginatedCandidates = useMemo(() => {
+    const start = (currentPage - 1) * pageSize
+    return onlineCandidates.slice(start, start + pageSize)
+  }, [onlineCandidates, currentPage, pageSize])
+
+  const totalOnlineCount = useMemo(
+    () => (Array.isArray(sessions) ? sessions.filter((s) => s?.online).length : 0),
+    [sessions],
+  )
 
   return (
     <Modal
@@ -455,46 +269,142 @@ export default function MultiCandidateStreamModal({ isOpen, onClose, sessions = 
       title={
         <div className="flex items-center gap-2">
           <span className="w-2.5 h-2.5 bg-emerald-500 rounded-full animate-pulse" />
-          <span>Multi-Candidate Stream Monitor (Simulcast Grid)</span>
+          <span>Multi-Candidate Stream Monitor (LiveKit SFU Grid)</span>
         </div>
       }
-      subtitle={`Adaptive monitoring grid (360p / 15 FPS). Click any candidate to inspect in full 720p HD.`}
+      subtitle="Paginated 180p/360p simulcast grid supporting 100–500 live candidates. Click any tile for 540p view + audio."
       maxWidth="max-w-7xl"
       footer={
-        <div className="flex items-center justify-between w-full">
-          <div className="text-xs text-slate-400 flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3 w-full">
+          <div className="text-xs text-slate-500 flex items-center gap-2">
             <span className="inline-block w-2 h-2 rounded-full bg-indigo-500" />
-            <span>Layered Adaptive Streaming (LASS) active: ~200 kbps per stream</span>
+            <span>
+              Showing {paginatedCandidates.length} of {onlineCandidates.length} matched ({totalOnlineCount} live total)
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-sm font-semibold text-white transition-colors"
-          >
-            Close Monitor
-          </button>
+
+          <div className="flex items-center gap-2">
+            {totalPages > 1 && (
+              <div className="flex items-center gap-1.5 mr-2">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={currentPage === 1}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft size={14} /> Prev
+                </button>
+                <span className="px-2 text-xs font-semibold text-slate-700">
+                  Page {currentPage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={currentPage === totalPages}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Next <ChevronRight size={14} />
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-sm font-semibold text-white transition-colors"
+            >
+              Close Monitor
+            </button>
+          </div>
         </div>
       }
     >
-      <div className="mb-3 flex items-center justify-between text-xs text-slate-500">
-        <span className="font-medium text-slate-700 dark:text-slate-300">
-          {candidates.length} active candidate stream{candidates.length === 1 ? '' : 's'}
-        </span>
-        <span className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-          <Camera size={13} /> Camera feeds · Low-layer (360p / 15 FPS)
-        </span>
+      {/* Search, Alert Filters & Page Size Controls */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-[220px] max-w-sm">
+          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value)
+              setCurrentPage(1)
+            }}
+            placeholder="Search candidate, email, or interview..."
+            className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              setAlertsFirst((v) => !v)
+              setCurrentPage(1)
+            }}
+            className={`rounded-lg border px-2.5 py-1.5 font-semibold transition-colors ${
+              alertsFirst
+                ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            Alerts First
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAlertsOnly((v) => !v)
+              setCurrentPage(1)
+            }}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-semibold transition-colors ${
+              alertsOnly
+                ? 'border-rose-300 bg-rose-50 text-rose-700'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            <ShieldAlert size={13} /> Flagged Only
+          </button>
+
+          <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
+            <span className="text-slate-500 font-medium">Per page:</span>
+            {[4, 8, 12].map((size) => (
+              <button
+                key={size}
+                type="button"
+                onClick={() => {
+                  setPageSize(size)
+                  setCurrentPage(1)
+                }}
+                className={`rounded px-2 py-0.5 font-bold transition-colors ${
+                  pageSize === size ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {size}
+              </button>
+            ))}
+          </div>
+
+          <span className="hidden sm:flex items-center gap-1.5 text-slate-500 ml-1">
+            <Camera size={13} /> 180p/360p · 15 FPS
+          </span>
+        </div>
       </div>
 
-      {candidates.length === 0 ? (
+      {paginatedCandidates.length === 0 ? (
         <div className="flex h-48 flex-col items-center justify-center gap-2 text-sm text-slate-400">
           <Activity size={32} className="opacity-40" />
-          <span>No online candidates available at this moment.</span>
+          <span>
+            {totalOnlineCount === 0
+              ? 'No online candidates available at this moment.'
+              : 'No live candidates match your current filter.'}
+          </span>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {candidates.map(session => (
+          {paginatedCandidates.map((session) => (
             <CandidateStreamCard
-              key={session.link_id || session.session_id || session.id}
+              key={sessionLinkId(session)}
               session={session}
               token={token}
               onSelectCandidate={onSelectCandidate}

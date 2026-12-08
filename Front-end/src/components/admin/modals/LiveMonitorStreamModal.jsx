@@ -1,11 +1,29 @@
-import React, { useState, useEffect, useRef, useCallback, memo } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { API_BASE_URL } from '../../../apiConfig'
-import { getIceServers, initIceServers } from '../../../utils/webrtcConfig'
+import { connectLiveKitViewer } from '../../../utils/livekitSubscriber'
 import Modal from '../../Modal'
 import { useSelector } from 'react-redux'
-import { Video, Mic, MicOff, MonitorOff, Monitor, Camera, Activity, ShieldAlert, Code, MessageSquare, Briefcase, AlertTriangle, RefreshCw, Share2, Copy, CheckCircle2, Users } from 'lucide-react'
+import {
+  Mic,
+  MicOff,
+  MonitorOff,
+  Monitor,
+  Camera,
+  Activity,
+  ShieldAlert,
+  Code,
+  MessageSquare,
+  Briefcase,
+  AlertTriangle,
+  RefreshCw,
+  Share2,
+  Copy,
+  CheckCircle2,
+  Users,
+  Volume2,
+  VolumeX,
+} from 'lucide-react'
 
-// Maps violation_type values to a human-readable label + colour class
 const VIOLATION_META = {
   tab_switch:          { label: 'Tab Switch',          color: 'text-rose-600',   bg: 'bg-rose-50   border-rose-200' },
   screenshot_shortcut: { label: 'Screenshot Attempt',  color: 'text-orange-600', bg: 'bg-orange-50 border-orange-200' },
@@ -32,40 +50,9 @@ function formatTs(ts) {
   if (!ts) return ''
   try {
     return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-  } catch { return ts }
-}
-
-const ICE_SERVERS = getIceServers()
-
-function getTrackType(track) {
-  const label = (track.label || '').toLowerCase()
-  if (/screen|display|monitor|window|tab|share/.test(label)) return 'screen'
-  if (/camera|webcam|front|user|face/.test(label)) return 'camera'
-  return 'unknown'
-}
-
-const buildRemoteViewStream = (stream, mode) => {
-  if (!stream) return null
-  const videoTracks = [...stream.getVideoTracks()].filter(t => t.readyState === 'live')
-  const audioTracks = [...stream.getAudioTracks()].filter(t => t.readyState === 'live')
-  if (videoTracks.length === 0) return stream
-
-  let selectedVideoTrack = null
-
-  if (mode === 'camera') {
-    selectedVideoTrack = videoTracks.find(track => getTrackType(track) === 'camera') || videoTracks[0]
-  } else {
-    // If admin requested screen, check if screen track exists
-    const screenTrack = videoTracks.find(track => getTrackType(track) === 'screen') || (videoTracks.length > 1 ? videoTracks[1] : null)
-    // If screen track is present and live, use it; otherwise seamlessly fall back to camera
-    selectedVideoTrack = screenTrack || videoTracks[0]
+  } catch {
+    return ts
   }
-
-  if (!selectedVideoTrack) {
-    return stream
-  }
-
-  return new MediaStream([selectedVideoTrack, ...audioTracks])
 }
 
 export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
@@ -74,101 +61,110 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
   const [violations, setViolations] = useState([])
   const [retryCount, setRetryCount] = useState(0)
   const [viewMode, setViewMode] = useState('camera')
-  const [remoteStream, setRemoteStream] = useState(null)
+  const [streams, setStreams] = useState({ camera: null, screen: null, combined: null })
   const [trackAvailability, setTrackAvailability] = useState({ camera: false, screen: false })
   const [shareLink, setShareLink] = useState('')
   const [generatingLink, setGeneratingLink] = useState(false)
   const [copied, setCopied] = useState(false)
-  const [spectatorCount, setSpectatorCount] = useState(0)
+  const [apiSpectatorCount, setApiSpectatorCount] = useState(0)
+  const [liveKitSpectatorCount, setLiveKitSpectatorCount] = useState(0)
   const [isCandidateNetworkDown, setIsCandidateNetworkDown] = useState(false)
+  const [isMuted, setIsMuted] = useState(false)
 
-  const violationsPollRef = useRef(null)
   const videoRef = useRef(null)
-  const wsRef = useRef(null)
-  const pcRef = useRef(null)
-  const pendingIceCandidatesRef = useRef([])
-  const streamTimeoutRef = useRef(null)  // fire if no video track arrives in time
-  const mountedRef = useRef(false)
-  const lastTelemetryAtRef = useRef(0)
-  const lastBytesReceivedRef = useRef(null)
-  const frozenCountRef = useRef(0)
-  const networkDownRef = useRef(false)
-  // Keep a ref to the latest status so the setTimeout inside sendOffer always
-  // reads the current value without needing `status` in its dependency array.
-  // Without this the useCallback recreates on every status transition, which
-  // causes ws.onopen to capture a stale sendOffer reference.
-  const statusRef = useRef(status)
-  useEffect(() => { statusRef.current = status }, [status])
-  const token = useSelector(state => state.auth.token)
-  const user = useSelector(state => state.auth.user)
-  // Generate a distinct tab/session-unique ID so multiple tabs/windows logged into the same admin do not conflict
-  const adminIdRef = useRef(null)
-  if (!adminIdRef.current) {
-    const base = (user?.email || user?._id || user?.id || 'admin').replace(/[^a-zA-Z0-9_]/g, '_')
-    adminIdRef.current = `${base}_tab_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`
-  }
-  const heartbeatTimerRef = useRef(null)
+  const viewerRef = useRef(null)
+  const token = useSelector((state) => state.auth.token)
 
-  // ── Violations & Spectator Count polling ───────────────────────────────────
+  const sessionId =
+    typeof session === 'string'
+      ? session
+      : session?.link_id || session?.session_id || session?.id || session?._id || session?.interview_id
+
+  const spectatorCount = Math.max(apiSpectatorCount, liveKitSpectatorCount)
+
+  // ── Violations, Snapshot Fallback & Spectator Count Polling ─────────────────
   useEffect(() => {
-    if (!isOpen || !session) return
-    const linkId = typeof session === 'string' ? session : (session?.link_id || session?.session_id || session?.id || session?._id || session?.interview_id)
-    if (!linkId || linkId === 'undefined') return
+    if (!isOpen || !sessionId || sessionId === 'undefined' || !token) return undefined
 
     const fetchViolations = async () => {
       try {
-        const res = await fetch(`${API_BASE_URL}/admin/interview/${linkId}`, {
+        const res = await fetch(`${API_BASE_URL}/admin/interview/${sessionId}`, {
           headers: { Authorization: `Bearer ${token}` },
         })
         if (!res.ok) return
         const data = await res.json()
         const raw = data?.violations ?? data?.alerts ?? data?.proctoring_alerts ?? []
         if (Array.isArray(raw)) {
-          setViolations(raw.map(v => ({
-            type: v.violation_type || v.type || v.alert_type || 'warning',
-            details: v.details || v.message || (typeof v === 'string' ? v : ''),
-            timestamp: v.timestamp || v.ts || '',
-          })))
+          setViolations(
+            raw.map((v) => ({
+              type: v.violation_type || v.type || v.alert_type || 'warning',
+              details: v.details || v.message || (typeof v === 'string' ? v : ''),
+              timestamp: v.timestamp || v.ts || '',
+            })),
+          )
         }
-      } catch { /* non-fatal */ }
+      } catch {
+        /* non-fatal */
+      }
+    }
+
+    const fetchSnapshotTelemetry = async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/admin/live-snapshot/${sessionId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const snap = await res.json()
+        setTelemetry((prev) => ({
+          ...(prev || {}),
+          audio_level: snap.audio_level ?? prev?.audio_level ?? 0,
+          current_question: snap.current_question ?? prev?.current_question,
+          total_questions: snap.total_questions ?? prev?.total_questions,
+          proctoring_alerts: snap.proctoring_alerts ?? prev?.proctoring_alerts ?? 0,
+          round_type: snap.round_type ?? prev?.round_type,
+        }))
+      } catch {
+        /* non-fatal */
+      }
     }
 
     const fetchSpectatorCount = async () => {
       try {
-        const res = await fetch(`${API_BASE_URL}/admin/interview/${linkId}/spectator-count`, {
+        const res = await fetch(`${API_BASE_URL}/admin/interview/${sessionId}/spectator-count`, {
           headers: { Authorization: `Bearer ${token}` },
         })
         if (res.ok) {
           const data = await res.json()
-          setSpectatorCount(data.spectator_count || 0)
+          setApiSpectatorCount(data.spectator_count || 0)
         }
-      } catch { /* non-fatal */ }
+      } catch {
+        /* non-fatal */
+      }
     }
 
     fetchViolations()
+    fetchSnapshotTelemetry()
     fetchSpectatorCount()
-    violationsPollRef.current = setInterval(() => {
-      fetchViolations()
-    }, 15000)
-    // Spectator count changes rarely — poll less aggressively
-    const spectatorPoll = setInterval(() => {
-      fetchSpectatorCount()
-    }, 20000)
+    const violationsPoll = setInterval(fetchViolations, 15000)
+    const snapshotPoll = setInterval(fetchSnapshotTelemetry, 6000)
+    const spectatorPoll = setInterval(fetchSpectatorCount, 20000)
+
     return () => {
-      clearInterval(violationsPollRef.current)
+      clearInterval(violationsPoll)
+      clearInterval(snapshotPoll)
       clearInterval(spectatorPoll)
       setViolations([])
-      setSpectatorCount(0)
+      setApiSpectatorCount(0)
+      setLiveKitSpectatorCount(0)
       setShareLink('')
       setCopied(false)
     }
-  }, [isOpen, session, token])
+  }, [isOpen, sessionId, token])
 
   const handleGenerateShareLink = async () => {
     try {
       setGeneratingLink(true)
-      const linkId = typeof session === 'string' ? session : (session?.link_id || session?.session_id || session?.id || session?._id || session?.interview_id)
-      const res = await fetch(`${API_BASE_URL}/admin/interview/${linkId}/spectator-token`, {
+      const res = await fetch(`${API_BASE_URL}/admin/interview/${sessionId}/spectator-token`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -180,7 +176,7 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
         throw new Error(errorData.detail || 'Failed to generate token')
       }
       const data = await res.json()
-      const spectatorUrl = `${window.location.origin}/spectate/${linkId}#token=${encodeURIComponent(data.token)}`
+      const spectatorUrl = `${window.location.origin}/spectate/${sessionId}#token=${encodeURIComponent(data.token)}`
       setShareLink(spectatorUrl)
     } catch (err) {
       console.error('Failed to generate spectator link', err)
@@ -197,496 +193,92 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
     setTimeout(() => setCopied(false), 2500)
   }
 
-  // ── WebRTC / Signaling ──────────────────────────────────────────────────────
-  const cleanup = useCallback(() => {
-    clearTimeout(streamTimeoutRef.current)
-    clearInterval(heartbeatTimerRef.current)
-    if (pcRef.current) {
-      pcRef.current.close()
-      pcRef.current = null
-    }
-    if (wsRef.current) {
-      wsRef.current.close()
-      wsRef.current = null
-    }
-    if (videoRef.current) videoRef.current.srcObject = null
-    setRemoteStream(null)
-  }, [])
-
-  const updateRemoteStreamFromReceivers = useCallback(() => {
-    const pc = pcRef.current
-    if (!pc) return
-
-    // addTransceiver creates receivers immediately. Only consider them active if the PC is connected
-    // or if the tracks are unmuted (meaning media is flowing).
-    const isConnected = pc.connectionState === 'connected'
-    
-    // Extract any live tracks attached to active receivers.
-    // Note: Do not reject tracks based on track.muted because in W3C WebRTC,
-    // remote tracks are initialized as muted until incoming media frames begin decoding.
-    const receiverTracks = pc.getReceivers()
-      .map(receiver => receiver.track)
-      .filter(track => track && track.readyState === 'live')
-
-    if (receiverTracks.length === 0) return
-
-    const receiverStream = new MediaStream(receiverTracks)
-    setRemoteStream(receiverStream)
-    if (mountedRef.current && isConnected) setStatus('streaming')
-  }, [])
-
-  // Detect a media-path outage even when the signaling WebSocket remains open.
-  // Avoid flagging normal static screens (e.g. reading code or questions) as outages.
+  // ── LiveKit High-Tier Subscription (540p Camera or ScreenShare + Audio) ───
   useEffect(() => {
-    if (!isOpen || !session) return
+    if (!isOpen || !sessionId || sessionId === 'undefined' || !token) return undefined
 
-    const healthInterval = setInterval(async () => {
-      const pc = pcRef.current
-      if (!pc || !mountedRef.current) return
+    setStatus('connecting')
+    setIsCandidateNetworkDown(false)
+    setStreams({ camera: null, screen: null, combined: null })
+    setTrackAvailability({ camera: false, screen: false })
 
-      const iceDown = ['disconnected', 'failed', 'closed'].includes(pc.iceConnectionState)
-      const telemetryStale = lastTelemetryAtRef.current > 0 && Date.now() - lastTelemetryAtRef.current > 20000
-
-      let mediaFrozen = false
-      try {
-        const stats = await pc.getStats()
-        let bytesReceived = 0
-        let decodedFrames = 0
-        let hasVideoReport = false
-
-        stats.forEach(report => {
-          if (report.type === 'inbound-rtp' && report.kind === 'video') {
-            hasVideoReport = true
-            bytesReceived += report.bytesReceived || 0
-            decodedFrames += report.framesDecoded || 0
-          }
-        })
-
-        if (hasVideoReport) {
-          mediaFrozen = lastBytesReceivedRef.current !== null && lastBytesReceivedRef.current === bytesReceived
-          frozenCountRef.current = mediaFrozen ? frozenCountRef.current + 1 : 0
-          lastBytesReceivedRef.current = bytesReceived
-        } else {
-          frozenCountRef.current = 0
-          lastBytesReceivedRef.current = null
-        }
-      } catch {
-        // ICE and telemetry signals still provide a useful fallback.
-      }
-
-      // Only flag network issue if ICE actually disconnected, telemetry is dead,
-      // or media is stalled for at least 8 samples (16 seconds) while ICE is not connected
-      const sustainedStall = frozenCountRef.current >= 8 && pc.iceConnectionState !== 'connected'
-      const networkDown = iceDown || (sustainedStall && telemetryStale)
-      if (networkDown !== networkDownRef.current) {
-        networkDownRef.current = networkDown
-        setIsCandidateNetworkDown(networkDown)
-      }
-    }, 2000)
+    const disconnect = connectLiveKitViewer({
+      linkId: sessionId,
+      authToken: token,
+      role: 'admin',
+      tier: 'high',
+      preferredView: 'camera',
+      onStatusChange: (nextStatus) => setStatus(nextStatus),
+      onTracksChange: ({ stream, cameraStream, screenStream, hasCamera, hasScreen }) => {
+        setStreams({ camera: cameraStream, screen: screenStream, combined: stream })
+        setTrackAvailability({ camera: hasCamera, screen: hasScreen })
+      },
+      onTelemetry: (data) => setTelemetry(data),
+      onSpectatorCountChange: (count) => setLiveKitSpectatorCount(count),
+      onNetworkIssueChange: (down) => setIsCandidateNetworkDown(Boolean(down)),
+    })
+    viewerRef.current = disconnect
 
     return () => {
-      clearInterval(healthInterval)
-      lastTelemetryAtRef.current = 0
-      lastBytesReceivedRef.current = null
-      frozenCountRef.current = 0
-      networkDownRef.current = false
-      setIsCandidateNetworkDown(false)
-    }
-  }, [isOpen, session])
-
-  /**
-   * sendOffer:
-   * (Re-)creates the RTCPeerConnection, attaches track listeners, creates an SDP offer,
-   * sets localDescription, and sends it over the WebSocket.
-   *
-   * Called once on socket open, and re-invoked on-demand if the stream doesn't arrive in time.
-   */
-  const sendOfferRef = useRef(null)
-  const connectionIdRef = useRef(null)
-  const viewerIdRef = useRef(null)
-  const offerIdRef = useRef(null)
-  const iceCandidateQueue = useRef([])
-  const wsReadyRef = useRef(false)
-  const offerAttemptsRef = useRef(0)
-
-  const closePc = useCallback(() => {
-    clearTimeout(streamTimeoutRef.current)
-    pendingIceCandidatesRef.current = []
-    if (pcRef.current) {
-      try { pcRef.current.close() } catch (_) {}
-      pcRef.current = null
-    }
-    if (videoRef.current) videoRef.current.srcObject = null
-  }, [])
-
-  // ── sendOffer ────────────────────────────────────────────────────────────────
-  // Uses wsRef.current directly (no closure over ws param) to avoid stale refs.
-  // Called when: WS opens, user force-retries, or 12s timeout fires.
-  const sendOffer = useCallback(async (ws, connectionId) => {
-    const currentConnectionId = connectionId ?? connectionIdRef.current
-
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      console.warn('[AdminWebRTC] sendOffer: WS not open, skipping')
-      return
-    }
-
-    if (currentConnectionId && connectionIdRef.current && connectionIdRef.current !== currentConnectionId) {
-      console.warn('[AdminWebRTC] sendOffer: stale socket, skipping')
-      return
-    }
-
-    if (wsRef.current && wsRef.current !== ws) {
-      console.warn('[AdminWebRTC] sendOffer: stale socket instance, skipping')
-      return
-    }
-
-    if (currentConnectionId) connectionIdRef.current = currentConnectionId
-
-    closePc()
-
-    try {
-      await initIceServers()
-      const pc = new RTCPeerConnection({ iceServers: getIceServers() })
-      console.log('[LiveMonitor] RTCPeerConnection created with', getIceServers().length, 'ICE servers')
-      pcRef.current = pc
-      iceCandidateQueue.current = []
-      const nextOfferAttempt = ++offerAttemptsRef.current
-      const offerId = currentConnectionId ? `offer-${currentConnectionId}-${nextOfferAttempt}` : `offer-${Date.now()}-${nextOfferAttempt}`
-      offerIdRef.current = offerId
-
-      pc.onicecandidate = (e) => {
-        if (e.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: 'webrtc_ice_candidate',
-            candidate: e.candidate,
-            admin_id: adminIdRef.current
-          }))
-        }
-      }
-
-      pc.ontrack = (e) => {
-        console.log(`[AdminWebRTC] Remote track received: ${e.track.kind}`)
-        // Listen for track unmuting, which fires when media packets begin flowing
-        e.track.onunmute = () => {
-          console.log(`[AdminWebRTC] Remote track unmuted: ${e.track.kind}`)
-          updateRemoteStreamFromReceivers()
-        }
-        updateRemoteStreamFromReceivers()
-        clearTimeout(streamTimeoutRef.current)
-        if (mountedRef.current) setStatus('streaming')
-      }
-
-      pc.onconnectionstatechange = () => {
-        console.log('[AdminWebRTC] PC state:', pc.connectionState)
-        if (pc.connectionState === 'connected') {
-          if (mountedRef.current) {
-            setStatus('streaming')
-            updateRemoteStreamFromReceivers()
-          }
-        } else if (pc.connectionState === 'failed') {
-          if (mountedRef.current) {
-            console.warn('[AdminWebRTC] PC state failed. Retrying offer...')
-            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-              sendOfferRef.current?.(wsRef.current)
-            } else {
-              setStatus('disconnected')
-            }
-          }
-        } else if (pc.connectionState === 'disconnected') {
-          // Grace period for transient disconnects (window switch / background throttling)
-          setTimeout(() => {
-            if (mountedRef.current && pcRef.current?.connectionState === 'disconnected') {
-              console.warn('[AdminWebRTC] PC still disconnected. Retrying offer...')
-              if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-                sendOfferRef.current?.(wsRef.current)
-              } else {
-                setStatus('disconnected')
-              }
-            }
-          }, 4000)
-        }
-      }
-
-      // The candidate publishes two video tracks: camera first, screen second.
-      // Advertise both receive slots so the screen track is negotiated instead
-      // of being dropped by the single-video offer.
-      pc.addTransceiver('video', { direction: 'recvonly' })
-      pc.addTransceiver('video', { direction: 'recvonly' })
-      pc.addTransceiver('audio', { direction: 'recvonly' })
-
-      const offer = await pc.createOffer()
-      await pc.setLocalDescription(offer)
-      ws.send(JSON.stringify({
-        type: 'webrtc_offer',
-        sdp: offer,
-        admin_id: adminIdRef.current,
-        stream_tier: 'high'
-      }))
-
-      if (mountedRef.current) setStatus('negotiating')
-
-      // If no video track arrives within 25 s, retry the offer automatically (or wait if candidate is initializing)
-      streamTimeoutRef.current = setTimeout(() => {
-        if (mountedRef.current && statusRef.current !== 'streaming' && statusRef.current !== 'waiting_tracks') {
-          console.warn('[AdminWebRTC] No stream in 25 s — retrying offer...')
-          if (sendOfferRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
-            sendOfferRef.current(wsRef.current)
-          }
-        }
-      }, 25000)
-
-    } catch (err) {
-      console.error('[AdminWebRTC] sendOffer error:', err)
-      if (mountedRef.current) setStatus('error')
-    }
-  }, [])
-
-  useEffect(() => {
-    sendOfferRef.current = sendOffer
-  }, [sendOffer])
-
-  const sessionId = typeof session === 'string'
-    ? session
-    : (session?.link_id || session?.session_id || session?.id || session?._id || session?.interview_id)
-
-  useEffect(() => {
-    if (!isOpen || !session) return
-    let disposed = false
-    mountedRef.current = true
-
-    if (!sessionId || sessionId === 'undefined') {
-      console.warn('[AdminWebRTC] No valid session ID provided to LiveMonitorStreamModal:', session)
-      setStatus('error')
-      return
-    }
-
-    const base = (user?.email || user?._id || user?.id || 'admin').replace(/[^a-zA-Z0-9_]/g, '_')
-    adminIdRef.current = `${base}_tab_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`
-
-    const adminBaseUrl = API_BASE_URL.endsWith('/') ? API_BASE_URL.slice(0, -1) : API_BASE_URL
-    const wsUrl =
-      adminBaseUrl.replace(/^https/, 'wss').replace(/^http/, 'ws') +
-      `/ws/webrtc/admin/${sessionId}?token=${token}&admin_id=${encodeURIComponent(adminIdRef.current)}`
-
-    console.log('[AdminWebRTC] Connecting with admin_id:', adminIdRef.current)
-    setStatus('connecting')
-
-    const ws = new WebSocket(wsUrl)
-    wsRef.current = ws
-
-    ws.onopen = async () => {
-      console.log('[AdminWebRTC] WS open — starting heartbeat & sending initial offer')
-      clearInterval(heartbeatTimerRef.current)
-      heartbeatTimerRef.current = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping' }))
-        }
-      }, 15_000)
-
-      await sendOffer(ws)
-    }
-
-    ws.onmessage = async (event) => {
-      try {
-        const msg = JSON.parse(event.data)
-
-        if (msg.type === 'pong' || msg.type === 'ping') {
-          return // Heartbeat response
-        }
-
-        if (msg.type === 'admin_connected') {
-          if (msg.admin_id) {
-            adminIdRef.current = msg.admin_id
-          }
-          return
-        }
-
-        if (msg.type === 'candidate_connected') {
-          console.log('[AdminWebRTC] Candidate reconnected/ready. Sending fresh offer...')
-          if (mountedRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
-            sendOffer(wsRef.current)
-          }
-          return
-        }
-
-        if (msg.type === 'candidate_not_ready') {
-          console.log('[AdminWebRTC] Candidate media tracks initializing (device check or permissions). Waiting for candidate...')
-          clearTimeout(streamTimeoutRef.current)
-          if (mountedRef.current && statusRef.current !== 'streaming') {
-            setStatus('waiting_tracks')
-          }
-          return
-        }
-
-        if (msg.type === 'telemetry') {
-          if (mountedRef.current) {
-            lastTelemetryAtRef.current = Date.now()
-            setTelemetry(msg.data)
-          }
-
-        } else if (msg.type === 'webrtc_answer') {
-          // Strictly ignore SDP answers meant for other admin instances / tabs
-          if (msg.target_admin_id && msg.target_admin_id !== adminIdRef.current) {
-            return
-          }
-          if (mountedRef.current) setStatus('negotiating')
-          console.debug('[AdminWebRTC] Received answer — applying remote description')
-          if (pcRef.current && pcRef.current.signalingState !== 'stable') {
-            await pcRef.current.setRemoteDescription(new RTCSessionDescription(msg.sdp))
-          }
-          
-          // Flush any pending ICE candidates received before the remote description was set
-          const queued = pendingIceCandidatesRef.current || []
-          pendingIceCandidatesRef.current = []
-          for (const cand of queued) {
-            try { await pcRef.current.addIceCandidate(new RTCIceCandidate(cand)) } catch (_) {}
-          }
-          
-          // Try extracting tracks from receivers after applying remote description
-          updateRemoteStreamFromReceivers()
-
-        } else if (msg.type === 'webrtc_ice_candidate') {
-          // Strictly ignore ICE candidates meant for other admin instances / tabs
-          if (msg.target_admin_id && msg.target_admin_id !== adminIdRef.current) {
-            return
-          }
-          if (pcRef.current && pcRef.current.remoteDescription && pcRef.current.remoteDescription.type) {
-            try { await pcRef.current.addIceCandidate(new RTCIceCandidate(msg.candidate)) } catch (_) {}
-          } else {
-            // Remote description not set yet, queue the candidate
-            pendingIceCandidatesRef.current.push(msg.candidate)
-          }
-
-        } else if (msg.type === 'candidate_disconnected') {
-          clearTimeout(streamTimeoutRef.current)
-          if (mountedRef.current) {
-            // Only set disconnected if the peer connection is not actively streaming media
-            if (!pcRef.current || pcRef.current.connectionState !== 'connected') {
-              setStatus('disconnected')
-              setIsCandidateNetworkDown(true)
-            }
-          }
-        }
-      } catch (err) {
-        console.error('[AdminWebRTC] onmessage error:', err)
-      }
-    }
-
-    ws.onerror = (e) => {
-      console.error('[AdminWebRTC] WS error:', e)
-      if (mountedRef.current) setStatus('error')
-    }
-
-    ws.onclose = (e) => {
-      console.log(`[AdminWebRTC] WS closed (${e.code})`)
-      clearInterval(heartbeatTimerRef.current)
-      if (disposed) return
-      if (mountedRef.current) {
-        if (sessionId && sessionId !== 'undefined') {
-          // Auto-reconnect on drop with exponential backoff
-          const delay = Math.min(2000 * Math.pow(1.5, retryCount), 15000)
-          console.log(`[AdminWebRTC] Auto-reconnecting in ${delay}ms...`)
-          setTimeout(() => {
-            if (mountedRef.current) {
-              setRetryCount(c => c + 1)
-            }
-          }, delay)
-        } else {
-          setStatus('disconnected')
-        }
-      }
-    }
-
-    // Auto-recover stream when admin switches back to the tab/window
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && mountedRef.current) {
-        if (wsRef.current?.readyState !== WebSocket.OPEN) {
-          console.log('[AdminWebRTC] Tab focused: socket closed. Reconnecting...')
-          setRetryCount(c => c + 1)
-        } else if (statusRef.current !== 'streaming' && statusRef.current !== 'waiting_tracks' && statusRef.current !== 'connecting') {
-          console.log('[AdminWebRTC] Tab focused: stream inactive. Retrying offer...')
-          if (sendOfferRef.current && wsRef.current) {
-            sendOfferRef.current(wsRef.current)
-          }
-        }
-      }
-    }
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-    window.addEventListener('focus', handleVisibilityChange)
-
-    return () => {
-      disposed = true
-      ws.onclose = null
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
-      window.removeEventListener('focus', handleVisibilityChange)
-      mountedRef.current = false
-      cleanup()
-    }
-  }, [isOpen, sessionId, token, retryCount])  // sessionId, not session object
-
-  const handleManualRetry = () => {
-    cleanup()
-    setStatus('connecting')
-    setRetryCount(c => c + 1)
-  }
-
-  const videoTracks = remoteStream?.getVideoTracks() || []
-  const hasCameraTrack = trackAvailability.camera
-  const hasScreenTrack = trackAvailability.screen
-
-  useEffect(() => {
-    if (!remoteStream) {
+      viewerRef.current = null
+      disconnect()
+      if (videoRef.current) videoRef.current.srcObject = null
+      setStreams({ camera: null, screen: null, combined: null })
       setTrackAvailability({ camera: false, screen: false })
-      return
     }
-
-    const cameraFound = videoTracks.some(track => getTrackType(track) === 'camera') || videoTracks.length >= 1
-    const screenFound = videoTracks.some(track => getTrackType(track) === 'screen') || videoTracks.length >= 2
-    setTrackAvailability({ camera: cameraFound, screen: screenFound })
-  }, [remoteStream, videoTracks.length])
+  }, [isOpen, sessionId, token, retryCount])
 
   useEffect(() => {
-    if (!videoRef.current) return
-    if (!remoteStream) {
-      videoRef.current.srcObject = null
-      return
-    }
-    const targetStream = buildRemoteViewStream(remoteStream, viewMode)
-    if (!targetStream) return
+    viewerRef.current?.setPreferredView?.(viewMode)
+  }, [viewMode])
 
-    const currentStream = videoRef.current.srcObject
-    const currentVideoTrack = currentStream?.getVideoTracks()?.[0]
-    const targetVideoTrack = targetStream?.getVideoTracks()?.[0]
+  const handleManualRetry = useCallback(() => {
+    setStatus('connecting')
+    setIsCandidateNetworkDown(false)
+    setRetryCount((c) => c + 1)
+  }, [])
 
-    // Only update srcObject if the track actually changed to prevent decoder buffer flushes
-    if (!currentStream || currentVideoTrack?.id !== targetVideoTrack?.id) {
-      videoRef.current.srcObject = targetStream
-      videoRef.current.muted = true
-      videoRef.current.play().catch(() => {
-        // Autoplay may be blocked, but the video source is attached.
-      })
-    }
-  }, [remoteStream, viewMode])
+  const activeStream =
+    viewMode === 'screen' && streams.screen
+      ? streams.screen
+      : streams.camera || streams.combined
 
   useEffect(() => {
-    if (!isOpen) return
-    const interval = setInterval(() => {
-      if (!remoteStream) updateRemoteStreamFromReceivers()
-    }, 2500)
-    return () => clearInterval(interval)
-  }, [isOpen, remoteStream, updateRemoteStreamFromReceivers])
+    const videoEl = videoRef.current
+    if (!videoEl) return
+    if (!activeStream) {
+      videoEl.srcObject = null
+      return
+    }
+    const currentSig = videoEl.srcObject?.getTracks?.()?.map((t) => t.id).sort().join('|') || ''
+    const targetSig = activeStream.getTracks?.()?.map((t) => t.id).sort().join('|') || ''
+    if (!videoEl.srcObject || currentSig !== targetSig) {
+      videoEl.srcObject = activeStream
+    }
+    videoEl.muted = isMuted
+    videoEl.play().catch(() => {
+      // Browser autoplay policy may block unmuted playback if no user gesture occurred;
+      // fall back to muted so live video keeps playing and let the admin click Unmute.
+      if (!videoEl.muted) {
+        videoEl.muted = true
+        setIsMuted(true)
+        videoEl.play().catch(() => {})
+      }
+    })
+  }, [activeStream, isMuted])
 
   useEffect(() => {
     if (isOpen && session) {
       setViewMode('camera')
+      setIsMuted(false)
     }
   }, [isOpen, session])
 
   useEffect(() => {
-    if (viewMode === 'screen' && !hasScreenTrack) {
+    if (viewMode === 'screen' && !trackAvailability.screen) {
       setViewMode('camera')
     }
-  }, [viewMode, hasScreenTrack])
+  }, [viewMode, trackAvailability.screen])
 
   const getRoundIcon = (type) => {
     if (type === 'coding') return <Code size={16} />
@@ -694,9 +286,20 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
     return <MessageSquare size={16} />
   }
 
-  const candidateName = (typeof session === 'object' && session?.candidate_name) ? session.candidate_name : 'Live Candidate'
-  const candidateEmail = (typeof session === 'object' && session?.candidate_email) ? session.candidate_email : 'Active Stream'
-  const displaySessionId = (typeof session === 'object' && (session?.session_id || session?.link_id)) ? (session.session_id || session.link_id) : (typeof session === 'string' ? session : 'N/A')
+  const hasCameraTrack = trackAvailability.camera
+  const hasScreenTrack = trackAvailability.screen
+  const remoteStream = activeStream
+
+  const candidateName =
+    typeof session === 'object' && session?.candidate_name ? session.candidate_name : 'Live Candidate'
+  const candidateEmail =
+    typeof session === 'object' && session?.candidate_email ? session.candidate_email : 'Active Stream'
+  const displaySessionId =
+    typeof session === 'object' && (session?.session_id || session?.link_id)
+      ? session.session_id || session.link_id
+      : typeof session === 'string'
+        ? session
+        : 'N/A'
 
   return (
     <Modal
@@ -704,7 +307,11 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
       onClose={onClose}
       title={
         <div className="flex items-center gap-2">
-          <span className={`w-2.5 h-2.5 rounded-full ${status === 'streaming' ? 'bg-success animate-pulse' : 'bg-amber-500'}`} />
+          <span
+            className={`w-2.5 h-2.5 rounded-full ${
+              status === 'streaming' ? 'bg-success animate-pulse' : 'bg-amber-500'
+            }`}
+          />
           Live Stream: <span className="font-bold">{candidateName}</span>
           {spectatorCount > 0 && (
             <span className="ml-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
@@ -718,7 +325,6 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
       maxWidth="max-w-4xl"
     >
       <div className="flex flex-col gap-4 text-slate-800 bg-white">
-
         {/* Action bar: Refresh & Share Spectator Link */}
         <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
           <div className="flex items-center gap-2">
@@ -727,8 +333,24 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
               onClick={handleManualRetry}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors shadow-sm"
             >
-              <RefreshCw size={13} className={status === 'connecting' || status === 'negotiating' ? 'animate-spin' : ''} />
+              <RefreshCw
+                size={13}
+                className={status === 'connecting' || status === 'negotiating' ? 'animate-spin' : ''}
+              />
               Refresh Stream
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsMuted((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors shadow-sm ${
+                isMuted
+                  ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                  : 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+              }`}
+              title={isMuted ? 'Unmute Candidate Audio' : 'Mute Candidate Audio'}
+            >
+              {isMuted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+              {isMuted ? 'Unmute Audio' : 'Audio On'}
             </button>
           </div>
 
@@ -750,7 +372,7 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
                   readOnly
                   value={shareLink}
                   className="text-xs text-slate-600 bg-white border border-slate-300 rounded px-2.5 py-1 w-56 truncate outline-none select-all"
-                  onFocus={e => e.target.select()}
+                  onFocus={(e) => e.target.select()}
                 />
                 <button
                   type="button"
@@ -784,11 +406,15 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
           <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-col justify-center">
             <span className="text-[0.65rem] font-bold text-slate-500 uppercase tracking-wider mb-1">Status</span>
             <div className="flex items-center gap-1.5 font-bold text-sm">
-              {status === 'streaming'      ? <span className="text-emerald-600">LIVE</span> :
-               status === 'connecting'     ? <span className="text-amber-500">Connecting...</span> :
-               status === 'waiting_tracks' ? <span className="text-amber-500">Candidate Setup...</span> :
-               status === 'negotiating'    ? <span className="text-indigo-500">Establishing...</span> :
-               <span className="text-red-500 uppercase">{status}</span>}
+              {status === 'streaming' ? (
+                <span className="text-emerald-600">LIVE (540p SFU)</span>
+              ) : status === 'connecting' ? (
+                <span className="text-amber-500">Connecting...</span>
+              ) : status === 'waiting_tracks' ? (
+                <span className="text-amber-500">Candidate Setup...</span>
+              ) : (
+                <span className="text-red-500 uppercase">{status}</span>
+              )}
             </div>
           </div>
 
@@ -800,23 +426,36 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
                   <span className="text-indigo-600">{getRoundIcon(telemetry.round_type)}</span>
                   Q{telemetry.current_question || 1}
                 </>
-              ) : '--'}
+              ) : (
+                '--'
+              )}
             </div>
           </div>
 
           <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-col justify-center">
             <span className="text-[0.65rem] font-bold text-slate-500 uppercase tracking-wider mb-1">Audio Level</span>
             <div className="flex items-center gap-2 font-bold text-sm text-slate-800">
-              {telemetry?.audio_level > 5 ? <Mic size={16} className="text-emerald-500" /> : <MicOff size={16} className="text-slate-400" />}
-              {telemetry ? Math.round(telemetry.audio_level) + '%' : '--'}
+              {telemetry?.audio_level > 5 ? (
+                <Mic size={16} className="text-emerald-500" />
+              ) : (
+                <MicOff size={16} className="text-slate-400" />
+              )}
+              {telemetry && typeof telemetry.audio_level === 'number' ? Math.round(telemetry.audio_level) + '%' : '--'}
             </div>
           </div>
 
           <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-col justify-center">
-            <span className="text-[0.65rem] font-bold text-slate-500 uppercase tracking-wider mb-1">Proctoring Alerts</span>
+            <span className="text-[0.65rem] font-bold text-slate-500 uppercase tracking-wider mb-1">
+              Proctoring Alerts
+            </span>
             <div className="flex items-center gap-1.5 font-bold text-sm">
-              <ShieldAlert size={16} className={(telemetry?.proctoring_alerts || violations.length) > 0 ? "text-rose-500" : "text-emerald-500"} />
-              <span className={(telemetry?.proctoring_alerts || violations.length) > 0 ? "text-rose-600" : "text-emerald-600"}>
+              <ShieldAlert
+                size={16}
+                className={(telemetry?.proctoring_alerts || violations.length) > 0 ? 'text-rose-500' : 'text-emerald-500'}
+              />
+              <span
+                className={(telemetry?.proctoring_alerts || violations.length) > 0 ? 'text-rose-600' : 'text-emerald-600'}
+              >
                 {Math.max(telemetry?.proctoring_alerts || 0, violations.length)} Alerts
               </span>
             </div>
@@ -833,7 +472,9 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
               type="button"
               onClick={() => setViewMode('screen')}
               disabled={!hasScreenTrack}
-              className={`px-3 py-1 text-xs font-semibold transition ${viewMode === 'screen' ? 'bg-white text-slate-900' : 'text-slate-500 hover:bg-slate-100'} ${!hasScreenTrack ? 'opacity-50 cursor-not-allowed' : ''}`}
+              className={`inline-flex items-center px-3 py-1 text-xs font-semibold transition ${
+                viewMode === 'screen' ? 'bg-white text-slate-900' : 'text-slate-500 hover:bg-slate-100'
+              } ${!hasScreenTrack ? 'opacity-50 cursor-not-allowed' : ''}`}
             >
               <Monitor size={14} />
               <span className="ml-1">Screen</span>
@@ -842,7 +483,9 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
               type="button"
               onClick={() => setViewMode('camera')}
               disabled={!hasCameraTrack}
-              className={`px-3 py-1 text-xs font-semibold transition ${viewMode === 'camera' ? 'bg-white text-slate-900' : 'text-slate-500 hover:bg-slate-100'} ${!hasCameraTrack ? 'opacity-50 cursor-not-allowed' : ''}`}
+              className={`inline-flex items-center px-3 py-1 text-xs font-semibold transition ${
+                viewMode === 'camera' ? 'bg-white text-slate-900' : 'text-slate-500 hover:bg-slate-100'
+              } ${!hasCameraTrack ? 'opacity-50 cursor-not-allowed' : ''}`}
             >
               <Camera size={14} />
               <span className="ml-1">Camera</span>
@@ -851,7 +494,9 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
         </div>
 
         {remoteStream && !hasCameraTrack && viewMode === 'camera' && (
-          <div className="text-xs text-amber-600">Camera feed not detected. Showing available stream data where possible.</div>
+          <div className="text-xs text-amber-600">
+            Camera feed not detected. Showing available stream data where possible.
+          </div>
         )}
 
         {!remoteStream && (
@@ -860,12 +505,11 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
 
         {/* Video Player Area */}
         <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden border border-slate-200 shadow-inner flex items-center justify-center">
-
           <video
             ref={videoRef}
             autoPlay
             playsInline
-            muted
+            muted={isMuted}
             controls
             className={`w-full h-full object-contain ${remoteStream ? 'opacity-100' : 'opacity-0'}`}
           />
@@ -884,17 +528,19 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
                 <div className="flex flex-col items-center gap-3">
                   <Activity size={40} className="animate-pulse text-indigo-500" />
                   <p className="text-sm font-semibold tracking-wide">
-                    {status === 'connecting' ? 'Connecting to Candidate Stream...' :
-                     status === 'waiting_tracks' ? 'Candidate device initializing (permissions/setup)...' :
-                     'Negotiating WebRTC connection...'}
+                    {status === 'connecting'
+                      ? 'Connecting to LiveKit SFU Stream...'
+                      : status === 'waiting_tracks'
+                        ? 'Candidate device initializing (permissions/setup)...'
+                        : 'Subscribing to candidate tracks...'}
                   </p>
                   <span className="text-xs text-slate-400 text-center max-w-sm">
                     {status === 'waiting_tracks'
                       ? 'Stream will start automatically once camera check is completed by candidate.'
-                      : 'Establishing direct media channel...'}
+                      : 'Establishing low-latency media relay...'}
                   </span>
                   <button
-                    onClick={() => sendOffer(wsRef.current)}
+                    onClick={handleManualRetry}
                     className="mt-2 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 transition-colors text-white text-xs font-bold rounded shadow-md"
                   >
                     Force Retry Connection
@@ -903,7 +549,9 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
               ) : (
                 <div className="flex flex-col items-center gap-3">
                   <MonitorOff size={40} className="text-rose-500" />
-                  <p className="text-sm font-semibold tracking-wide text-rose-400">Stream Disconnected or Offline</p>
+                  <p className="text-sm font-semibold tracking-wide text-rose-400">
+                    Stream Disconnected or Offline
+                  </p>
                   <button
                     onClick={handleManualRetry}
                     className="mt-2 px-4 py-1.5 bg-rose-600 hover:bg-rose-500 transition-colors text-white text-xs font-bold rounded shadow-md flex items-center gap-2"
@@ -927,34 +575,36 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
                   {telemetry.round_type === 'coding' ? 'Coding Challenge' : 'Verbal Response'}
                 </span>
                 <span className="text-sm font-bold truncate text-white">
-                  Q{telemetry.current_question}: {telemetry.question_text || 'Interview Question'}
+                  Q{telemetry.current_question || 1}: {telemetry.question_text || 'Interview Question'}
                 </span>
               </div>
             </div>
           )}
         </div>
 
-        {/* ── Violations Feed ──────────────────────────────────────────────── */}
+        {/* Violations Feed */}
         <div className="border border-slate-200 rounded-xl overflow-hidden">
           <div className="flex items-center justify-between px-4 py-2.5 bg-slate-50 border-b border-slate-200">
             <div className="flex items-center gap-2">
               <AlertTriangle size={14} className={violations.length > 0 ? 'text-rose-500' : 'text-slate-400'} />
               <span className="text-xs font-bold text-slate-600 uppercase tracking-wider">Security Events</span>
             </div>
-            <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${
-              violations.length === 0
-                ? 'bg-emerald-100 text-emerald-700'
-                : violations.length < 3
-                  ? 'bg-amber-100 text-amber-700'
-                  : 'bg-rose-100 text-rose-700'
-            }`}>
+            <span
+              className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                violations.length === 0
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : violations.length < 3
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-rose-100 text-rose-700'
+              }`}
+            >
               {violations.length} event{violations.length !== 1 ? 's' : ''}
             </span>
           </div>
 
           {violations.length === 0 ? (
             <div className="px-4 py-5 text-center text-xs text-slate-400 font-medium">
-              No security violations recorded yet. Updates every 5 s.
+              No security violations recorded yet. Updates every 15 s.
             </div>
           ) : (
             <ul className="max-h-48 overflow-y-auto divide-y divide-slate-100">
@@ -963,7 +613,10 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
                 return (
                   <li
                     key={i}
-                    className={`flex items-start gap-3 px-4 py-2.5 text-xs ${meta.bg} border-l-2 ${meta.color.replace('text-', 'border-')}`}
+                    className={`flex items-start gap-3 px-4 py-2.5 text-xs ${meta.bg} border-l-2 ${meta.color.replace(
+                      'text-',
+                      'border-',
+                    )}`}
                   >
                     <ShieldAlert size={13} className={`mt-0.5 shrink-0 ${meta.color}`} />
                     <div className="flex-1 min-w-0">
@@ -981,7 +634,6 @@ export default function LiveMonitorStreamModal({ isOpen, onClose, session }) {
             </ul>
           )}
         </div>
-
       </div>
     </Modal>
   )

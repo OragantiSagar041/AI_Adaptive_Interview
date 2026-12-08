@@ -103,8 +103,9 @@ export const loadLiveSessions = createAsyncThunk(
   async (adminFilter = null, { getState, rejectWithValue }) => {
     try {
       const { API_BASE_URL, token } = getState().auth
-      const params = adminFilter ? { adminId: adminFilter } : {}
-      const res = await axios.get(`${API_BASE_URL}/api/superadmin/live-sessions`, {
+      const params = { limit: 500 }
+      if (adminFilter) params.adminId = adminFilter
+      const res = await axios.get(`${API_BASE_URL}/api/live-sessions`, {
         headers: { Authorization: `Bearer ${token}` },
         params
       })
@@ -151,6 +152,7 @@ const dashboardSlice = createSlice({
     ongoingCodingCount: 0,
     ongoingMonitoredCount: 0,
     liveSessions: [],
+    needsLiveSessionsRefresh: false,
     candidates: [],
     status: 'idle',
     summaryStatus: 'idle',
@@ -161,7 +163,8 @@ const dashboardSlice = createSlice({
       state.selectedAdminFilter = action.payload
     },
     updateLiveSnapshot: (state, action) => {
-      const { link_id, data } = action.payload;
+      const { link_id, data } = action.payload || {};
+      if (!link_id) return;
       const sessionIndex = state.liveSessions.findIndex(s => s.link_id === link_id);
       if (sessionIndex !== -1) {
         const session = state.liveSessions[sessionIndex];
@@ -169,14 +172,17 @@ const dashboardSlice = createSlice({
           ...session,
           ...data,
           online: true,
-          audio_level: data.audio_level ?? session.audio_level ?? 0,
-          current_question: data.current_question ?? session.current_question
+          audio_level: data?.audio_level ?? session.audio_level ?? 0,
+          current_question: data?.current_question ?? session.current_question
         };
         state.ongoingMonitoredCount = state.liveSessions.length
         state.ongoingLiveCount = state.liveSessions.filter(item => item.online).length
         state.ongoingAlertCount = state.liveSessions.filter(item => (item.proctoring_alerts || 0) > 0).length
         state.ongoingSpeakingCount = state.liveSessions.filter(item => (item.audio_level || 0) > 5).length
         state.ongoingCodingCount = state.liveSessions.filter(item => item.round_type === 'coding').length
+      } else {
+        // Newly joined candidate not yet in Redux list — trigger immediate fetch
+        state.needsLiveSessionsRefresh = true
       }
     }
   },
@@ -257,6 +263,13 @@ const dashboardSlice = createSlice({
         state.ongoingLiveCount = payload.ongoingLiveCount || 0
         state.ongoingMonitoredCount = payload.ongoingMonitoredCount || 0
         state.ongoingAlertCount = payload.ongoingAlertCount || 0
+        if (payload.ongoingSpeakingCount !== undefined) {
+          state.ongoingSpeakingCount = payload.ongoingSpeakingCount || 0
+        }
+        if (payload.ongoingCodingCount !== undefined) {
+          state.ongoingCodingCount = payload.ongoingCodingCount || 0
+        }
+        state.needsLiveSessionsRefresh = false
       })
   }
 })

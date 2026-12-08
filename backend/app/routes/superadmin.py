@@ -114,96 +114,18 @@ def superadmin_recruiters_stats(current_admin: dict = Depends(get_current_admin_
 @router.get("/superadmin/live-sessions")
 async def superadmin_live_sessions(
     adminId: Optional[str] = None,
+    limit: int = 500,
     current_admin: dict = Depends(get_current_admin_details),
 ):
-    """Fast endpoint returning only the live session snapshots for the active-today card."""
-    if current_admin.get("role") not in ["super_admin", "master"]:
+    """Fast endpoint returning up to 500 live session snapshots for SuperAdmin/Master."""
+    if current_admin.get("role") not in ["super_admin", "superadmin", "master"]:
         raise HTTPException(status_code=403, detail="Super Admin access required")
     try:
-        from app.db.redis_manager import manager
-        live_sessions = []
-        ongoing_live_count = 0
-        ongoing_alert_count = 0
+        from app.routes.ws_dashboard import compute_live_sessions_summary
 
-        query_filter = {
-            "status": {"$in": ["started", "completed"]},
-            "$or": [{"is_deactivated": False}, {"is_deactivated": {"$exists": False}}]
-        }
-        if current_admin.get("role") != "master":
-            query_filter["company_id"] = current_admin.get("company_id")
-        if current_admin.get("role") == "admin":
-            query_filter["created_by"] = current_admin["admin_id"]
-        elif adminId:
-            query_filter["created_by"] = adminId
-
-        rows = list(interview_sessions_collection.find(
-            query_filter,
-            {"link_id": 1, "candidate_name": 1, "candidate_email": 1, "created_at": 1, "interview_title": 1, "started_at": 1, "status": 1, "completed_at": 1, "interview_duration": 1}
-        ).sort("created_at", -1).limit(50))
-
-        rows = [
-            row for row in rows
-            if not row.get("completed_at") and sync_session_status(row) == "started"
-        ]
-        unique_rows = {}
-        for row in rows:
-            link_id = row.get("link_id")
-            if link_id and link_id not in unique_rows:
-                unique_rows[link_id] = row
-        rows = list(unique_rows.values())
-
-        # A candidate can have duplicate started records after refreshing or
-        # reopening the same invitation. Keep only the newest record per email.
-        unique_candidates = {}
-        for row in rows:
-            candidate_key = (row.get("candidate_email") or row.get("candidate_name") or "").strip().lower()
-            if candidate_key and candidate_key not in unique_candidates:
-                unique_candidates[candidate_key] = row
-        rows = list(unique_candidates.values()) if unique_candidates else rows
-
-        snapshots = await _load_live_snapshots([row.get("link_id", "") for row in rows])
-        now = datetime.now(timezone.utc)
-
-        for row in rows:
-            link_id = row.get("link_id", "")
-            snap = snapshots.get(link_id, {})
-            online = False
-            if snap.get("ts"):
-                try:
-                    ts_dt = datetime.fromisoformat(snap["ts"].replace("Z", "+00:00"))
-                    age_secs = (now - ts_dt).total_seconds()
-                    online = age_secs < 60
-                except Exception:
-                    pass
-
-            audio_level = snap.get("audio_level", 0)
-            session_item = {
-                "online": online,
-                "audio_level": audio_level,
-                "current_question": snap.get("current_question", ""),
-                "proctoring_alerts": snap.get("proctoring_alerts", 0),
-                "alert_types": snap.get("alert_types", []),
-                "face_visible": snap.get("face_visible"),
-                "face_count": snap.get("face_count", 0),
-                "round_type": snap.get("round_type"),
-                "link_id": link_id,
-                "candidate_name": row.get("candidate_name", ""),
-                "candidate_email": row.get("candidate_email", ""),
-                "interview_title": row.get("interview_title", ""),
-                "session_id": str(row.get("_id", ""))
-            }
-            live_sessions.append(session_item)
-            if online:
-                ongoing_live_count += 1
-            if snap.get("proctoring_alerts", 0) > 0:
-                ongoing_alert_count += 1
-
-        return {
-            "liveSessions": live_sessions,
-            "ongoingLiveCount": ongoing_live_count,
-            "ongoingMonitoredCount": len(rows),
-            "ongoingAlertCount": ongoing_alert_count,
-        }
+        return await compute_live_sessions_summary(current_admin, admin_id=adminId, limit=limit)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

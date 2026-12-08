@@ -343,6 +343,144 @@ async def dashboard_websocket(websocket: WebSocket, token: Optional[str] = None)
             except Exception:
                 pass
 
+async def compute_live_sessions_summary(
+    current_admin: dict,
+    admin_id: Optional[str] = None,
+    limit: int = 500,
+) -> Dict[str, Any]:
+    """Compute active/live interview sessions & snapshot metrics with role/tenant isolation."""
+    live_sessions = []
+    ongoing_monitored_count = 0
+    ongoing_live_count = 0
+    ongoing_alert_count = 0
+    ongoing_speaking_count = 0
+    ongoing_coding_count = 0
+
+    admin_user_doc = await asyncio.to_thread(
+        admins_collection.find_one, {"_id": ObjectId(current_admin["admin_id"])}
+    )
+    plan_ctx = get_admin_plan_context(admin_user_doc) if admin_user_doc else None
+    has_live = plan_ctx.get("capabilities", {}).get("live_monitoring", False) if plan_ctx else False
+    role = str(current_admin.get("role") or "").strip().lower()
+
+    if has_live or role in ["master", "super_admin", "superadmin"]:
+        query_filter = _build_dashboard_session_filter(current_admin, admin_id)
+        query_filter["status"] = {"$in": ["started", "completed"]}
+
+        safe_limit = min(max(1, int(limit or 500)), 1000)
+        rows = await asyncio.to_thread(
+            lambda: list(
+                interview_sessions_collection.find(
+                    query_filter,
+                    {
+                        "link_id": 1,
+                        "candidate_name": 1,
+                        "candidate_email": 1,
+                        "created_at": 1,
+                        "interview_id": 1,
+                        "interview_title": 1,
+                        "started_at": 1,
+                        "interview_duration": 1,
+                        "status": 1,
+                        "completed_at": 1,
+                    },
+                )
+                .sort("created_at", -1)
+                .limit(safe_limit)
+            )
+        )
+        rows = [
+            row
+            for row in rows
+            if not row.get("completed_at") and sync_session_status(row) == "started"
+        ]
+
+        unique_rows = {}
+        for row in rows:
+            link_id = row.get("link_id")
+            if link_id and link_id not in unique_rows:
+                unique_rows[link_id] = row
+        rows = list(unique_rows.values())
+
+        unique_candidates = {}
+        for row in rows:
+            candidate_key = (row.get("candidate_email") or row.get("candidate_name") or "").strip().lower()
+            if candidate_key and candidate_key not in unique_candidates:
+                unique_candidates[candidate_key] = row
+        rows = list(unique_candidates.values()) if unique_candidates else rows
+
+        ongoing_monitored_count = len(rows)
+        snapshots = await _load_live_snapshots([row.get("link_id", "") for row in rows])
+        now = datetime.now(timezone.utc)
+
+        for row in rows:
+            link_id = row.get("link_id", "")
+            snap = snapshots.get(link_id, {})
+            online = False
+            if snap.get("ts"):
+                try:
+                    ts_dt = datetime.fromisoformat(snap["ts"].replace("Z", "+00:00"))
+                    age_secs = (now - ts_dt).total_seconds()
+                    online = age_secs < 60
+                except Exception:
+                    pass
+
+            audio_level = snap.get("audio_level", 0)
+            current_question = snap.get("current_question", "")
+
+            session_item = {
+                "online": online,
+                "audio_level": audio_level,
+                "current_question": current_question,
+                "proctoring_alerts": snap.get("proctoring_alerts", 0),
+                "alert_types": snap.get("alert_types", []),
+                "last_alert_type": snap.get("last_alert_type"),
+                "face_visible": snap.get("face_visible"),
+                "face_count": snap.get("face_count", 0),
+                "multi_face": snap.get("multi_face", False),
+                "phone_detected": snap.get("phone_detected", False),
+                "eye_contact_lost": snap.get("eye_contact_lost", False),
+                "round_type": snap.get("round_type"),
+                "question_text": snap.get("question_text", ""),
+                "link_id": row.get("link_id", ""),
+                "candidate_name": row.get("candidate_name", ""),
+                "candidate_email": row.get("candidate_email", ""),
+                "interview_title": row.get("interview_title", ""),
+                "session_id": str(row.get("_id", "")),
+            }
+            live_sessions.append(session_item)
+
+            if online:
+                ongoing_live_count += 1
+            if snap.get("proctoring_alerts", 0) > 0:
+                ongoing_alert_count += 1
+            if audio_level > 5:
+                ongoing_speaking_count += 1
+            if snap.get("round_type") == "coding":
+                ongoing_coding_count += 1
+
+    return {
+        "liveSessions": live_sessions,
+        "ongoingMonitoredCount": ongoing_monitored_count,
+        "ongoingLiveCount": ongoing_live_count,
+        "ongoingAlertCount": ongoing_alert_count,
+        "ongoingSpeakingCount": ongoing_speaking_count,
+        "ongoingCodingCount": ongoing_coding_count,
+    }
+
+
+@router.get("/live-sessions")
+async def get_live_sessions(
+    adminId: Optional[str] = None,
+    admin_id: Optional[str] = None,
+    limit: int = 500,
+    current_admin: dict = Depends(get_current_admin_details),
+):
+    """Fast role-scoped endpoint returning up to 500 active live sessions with snapshot telemetry."""
+    target_admin = admin_id or adminId
+    return await compute_live_sessions_summary(current_admin, admin_id=target_admin, limit=limit)
+
+
 @router.get("/dashboard")
 @router.get("/api/dashboard")
 async def get_dashboard_aggregated_data(
@@ -851,104 +989,13 @@ async def get_dashboard_aggregated_data(
 
 
 
-        live_sessions = []
-        ongoing_monitored_count = 0
-        ongoing_live_count = 0
-        ongoing_alert_count = 0
-        ongoing_speaking_count = 0
-        ongoing_coding_count = 0
-        
-        # Plan capability checks
-        admin_user_doc = await asyncio.to_thread(
-            admins_collection.find_one, {"_id": ObjectId(current_admin["admin_id"])}
-        )
-        plan_ctx = get_admin_plan_context(admin_user_doc) if admin_user_doc else None
-        has_live = plan_ctx.get("capabilities", {}).get("live_monitoring", False) if plan_ctx else False
-        
-        if has_live or current_admin.get("role") in ["master", "super_admin"]:
-            query_filter = {
-                "status": {"$in": ["started", "completed"]},
-                "$or": [{"is_deactivated": False}, {"is_deactivated": {"$exists": False}}]
-            }
-            if current_admin.get("role") != "master":
-                query_filter["company_id"] = current_admin.get("company_id")
-            if current_admin.get("role") in ["admin", "recruiter", "subadmin"]:
-                query_filter["created_by"] = current_admin["admin_id"]
-            elif admin_id:
-                query_filter["created_by"] = admin_id
-            
-            rows = await asyncio.to_thread(
-                lambda: list(interview_sessions_collection.find(
-                    query_filter,
-                    {"link_id": 1, "candidate_name": 1, "candidate_email": 1, "created_at": 1, "interview_id": 1, "interview_title": 1, "started_at": 1, "interview_duration": 1, "status": 1, "completed_at": 1},
-                ).sort("created_at", -1))
-            )
-            rows = [
-                row for row in rows
-                if not row.get("completed_at") and sync_session_status(row) == "started"
-            ]
-            unique_rows = {}
-            for row in rows:
-                link_id = row.get("link_id")
-                if link_id and link_id not in unique_rows:
-                    unique_rows[link_id] = row
-            rows = list(unique_rows.values())
-            unique_candidates = {}
-            for row in rows:
-                candidate_key = (row.get("candidate_email") or row.get("candidate_name") or "").strip().lower()
-                if candidate_key and candidate_key not in unique_candidates:
-                    unique_candidates[candidate_key] = row
-            rows = list(unique_candidates.values()) if unique_candidates else rows
-            
-            ongoing_monitored_count = len(rows)
-            snapshots = await _load_live_snapshots([row.get("link_id", "") for row in rows])
-            for row in rows:
-                link_id = row.get("link_id", "")
-                snap = snapshots.get(link_id, {})
-                online = False
-                if snap.get("ts"):
-                    try:
-                        ts_dt = datetime.fromisoformat(snap["ts"].replace("Z", "+00:00"))
-                        age_secs = (datetime.now(timezone.utc) - ts_dt).total_seconds()
-                        online = age_secs < 60
-                    except Exception:
-                        pass
-                
-                audio_level = snap.get("audio_level", 0)
-                current_question = snap.get("current_question", "")
-                
-                session_item = {
-                    "online": online,
-                    "audio_level": audio_level,
-                    "current_question": current_question,
-                    "proctoring_alerts": snap.get("proctoring_alerts", 0),
-                    "alert_types": snap.get("alert_types", []),
-                    "last_alert_type": snap.get("last_alert_type"),
-                    "face_visible": snap.get("face_visible"),
-                    "face_count": snap.get("face_count", 0),
-                    "multi_face": snap.get("multi_face", False),
-                    "phone_detected": snap.get("phone_detected", False),
-                    "eye_contact_lost": snap.get("eye_contact_lost", False),
-                    "round_type": snap.get("round_type"),
-                    "question_text": snap.get("question_text", ""),
-                    "link_id": row.get("link_id", ""),
-                    "candidate_name": row.get("candidate_name", ""),
-                    "candidate_email": row.get("candidate_email", ""),
-                    "interview_title": row.get("interview_title", ""),
-                    "session_id": str(row.get("_id", ""))
-                }
-                live_sessions.append(session_item)
-                
-                if online:
-                    ongoing_live_count += 1
-                
-                if snap.get("proctoring_alerts", 0) > 0:
-                    ongoing_alert_count += 1
-                    
-                if audio_level > 5:
-                    ongoing_speaking_count += 1
-                if snap.get("round_type") == "coding":
-                    ongoing_coding_count += 1
+        live_summary = await compute_live_sessions_summary(current_admin, admin_id=admin_id)
+        live_sessions = live_summary["liveSessions"]
+        ongoing_monitored_count = live_summary["ongoingMonitoredCount"]
+        ongoing_live_count = live_summary["ongoingLiveCount"]
+        ongoing_alert_count = live_summary["ongoingAlertCount"]
+        ongoing_speaking_count = live_summary["ongoingSpeakingCount"]
+        ongoing_coding_count = live_summary["ongoingCodingCount"]
 
         credit_reqs = []
         if current_admin.get("role") in ["master", "super_admin"]:
