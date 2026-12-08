@@ -10,3 +10,15 @@ export const countFillers = (text) => {
   }
   return count;
 };
+
+/** Format arbitrary LLM-generated coding task values safely for React text rendering. */
+export const formatCodingValue = (value) => {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+};

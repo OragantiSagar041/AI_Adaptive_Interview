@@ -1,13 +1,17 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { 
   Briefcase, MapPin, Clock, CheckCircle2, User, Mail, Phone, 
   Link as LinkIcon, FileText, ArrowRight, Wallet, Target, Building2, 
-  BookOpen, X, UploadCloud, Paperclip, Trash2, FileCheck, Check, AlertCircle
+  BookOpen, X, UploadCloud, Paperclip, Trash2, FileCheck, Check, AlertCircle, AlertTriangle
 } from 'lucide-react';
 
 import { API_BASE_URL } from "../apiConfig";
+import DuplicateApplicationPrompt, {
+  EMAIL_PATTERN,
+  checkDuplicateApplication,
+} from '../components/DuplicateApplicationPrompt';
 
 const WORK_MODE_STYLES = {
   Remote: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -22,7 +26,11 @@ export default function JobApplicationPage() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [wasUpdated, setWasUpdated] = useState(false);
   const [error, setError] = useState('');
+  const [duplicateInfo, setDuplicateInfo] = useState(null);
+  const [showDuplicatePrompt, setShowDuplicatePrompt] = useState(false);
+  const checkSeqRef = useRef(0);
 
   // Resume state
   const [resumeMode, setResumeMode] = useState('upload'); // 'upload' | 'link'
@@ -83,8 +91,42 @@ export default function JobApplicationPage() {
     fetchJob();
   }, [jobId]);
 
+  const runDuplicateCheck = useCallback(async (emailVal, fileVal) => {
+    const seq = ++checkSeqRef.current;
+    try {
+      const result = await checkDuplicateApplication({
+        apiBaseUrl: API_BASE_URL,
+        jobId,
+        email: emailVal,
+        resumeFile: fileVal,
+      });
+      if (seq !== checkSeqRef.current) return null;
+      setDuplicateInfo(result);
+      return result;
+    } catch (err) {
+      console.error('Error checking duplicate application:', err);
+      return null;
+    }
+  }, [jobId]);
+
+  useEffect(() => {
+    const trimmedEmail = formData.email.trim();
+    if (!EMAIL_PATTERN.test(trimmedEmail) && !resumeFile) {
+      setDuplicateInfo(null);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      runDuplicateCheck(trimmedEmail, resumeFile);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [formData.email, resumeFile, runDuplicateCheck]);
+
   const handleInputChange = (e) => {
     const { name, value } = e.target;
+    if (name === 'email') {
+      setDuplicateInfo(null);
+      setShowDuplicatePrompt(false);
+    }
     setFormData(prev => ({ ...prev, [name]: value }));
   };
 
@@ -108,7 +150,10 @@ export default function JobApplicationPage() {
     setError('');
     setResumeFile(file);
     setParseSuccessMsg('');
+    setDuplicateInfo(null);
+    setShowDuplicatePrompt(false);
 
+    let effectiveEmail = formData.email;
     try {
       setParsingResume(true);
       const parseData = new FormData();
@@ -122,6 +167,7 @@ export default function JobApplicationPage() {
 
         let cleanName = (info.name || '').replace(/[^A-Za-z\s]/g, '').trim();
         let cleanPhone = (info.phone || '').replace(/\D/g, '');
+        effectiveEmail = info.email || effectiveEmail;
 
         setFormData(prev => ({
           ...prev,
@@ -141,6 +187,8 @@ export default function JobApplicationPage() {
     } finally {
       setParsingResume(false);
     }
+
+    await runDuplicateCheck(effectiveEmail, file);
   };
 
   const handleCoverLetterFileSelect = (file) => {
@@ -151,6 +199,51 @@ export default function JobApplicationPage() {
     }
     setError('');
     setCoverLetterFile(file);
+  };
+
+  const submitApplication = async (confirmOverwrite = false) => {
+    setSubmitting(true);
+    setError('');
+
+    try {
+      const data = new FormData();
+      data.append('name', formData.name);
+      data.append('email', formData.email);
+      data.append('phone', formData.phone || '');
+      data.append('linkedin_url', formData.linkedin_url || '');
+      data.append('resume_url', formData.resume_url || '');
+      data.append('cover_letter', formData.cover_letter || '');
+      if (confirmOverwrite) {
+        data.append('overwrite', 'true');
+      }
+
+      if (resumeMode === 'upload' && resumeFile) {
+        data.append('resume_file', resumeFile);
+      }
+      if (coverLetterMode === 'upload' && coverLetterFile) {
+        data.append('cover_letter_file', coverLetterFile);
+      }
+
+      const res = await axios.post(`${API_BASE_URL}/api/public/jobs/${jobId}/apply`, data, {
+        headers: {
+          'Content-Type': 'multipart/form-data',
+        }
+      });
+      if (res.data?.status === 'duplicate' || res.data?.requires_confirmation) {
+        setDuplicateInfo(res.data);
+        setShowDuplicatePrompt(true);
+        return;
+      }
+
+      setShowDuplicatePrompt(false);
+      setWasUpdated(Boolean(res.data?.updated));
+      setSubmitted(true);
+    } catch (err) {
+      console.error("Application error:", err);
+      setError(err.response?.data?.detail || 'Failed to submit application. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleSubmit = async (e) => {
@@ -164,37 +257,12 @@ export default function JobApplicationPage() {
       return;
     }
 
-    setSubmitting(true);
-    setError('');
-    
-    try {
-      const data = new FormData();
-      data.append('name', formData.name);
-      data.append('email', formData.email);
-      data.append('phone', formData.phone || '');
-      data.append('linkedin_url', formData.linkedin_url || '');
-      data.append('resume_url', formData.resume_url || '');
-      data.append('cover_letter', formData.cover_letter || '');
-
-      if (resumeMode === 'upload' && resumeFile) {
-        data.append('resume_file', resumeFile);
-      }
-      if (coverLetterMode === 'upload' && coverLetterFile) {
-        data.append('cover_letter_file', coverLetterFile);
-      }
-
-      await axios.post(`${API_BASE_URL}/api/public/jobs/${jobId}/apply`, data, {
-        headers: {
-          'Content-Type': 'multipart/form-data',
-        }
-      });
-      setSubmitted(true);
-    } catch (err) {
-      console.error("Application error:", err);
-      setError(err.response?.data?.detail || 'Failed to submit application. Please try again.');
-    } finally {
-      setSubmitting(false);
+    if (duplicateInfo?.exists) {
+      setShowDuplicatePrompt(true);
+      return;
     }
+
+    await submitApplication(false);
   };
 
   const formatFileSize = (bytes) => {
@@ -240,6 +308,45 @@ export default function JobApplicationPage() {
     );
   }
 
+  const isJobInactive = job && (
+    job.is_active === false ||
+    job.is_deactivated === true ||
+    String(job.status || '').toLowerCase() === 'inactive'
+  );
+
+  if (isJobInactive) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col font-sans">
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="bg-white p-8 md:p-10 rounded-3xl shadow-xl shadow-slate-200/50 max-w-md w-full text-center border border-slate-100">
+            <div className="w-20 h-20 rounded-full bg-amber-50 flex items-center justify-center mx-auto mb-6 border border-amber-200">
+              <Briefcase className="text-amber-600" size={32} />
+            </div>
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 border border-slate-200 mb-4">
+              Position Inactive
+            </span>
+            <h2 className="text-2xl font-black text-slate-800 mb-2">Applications Closed</h2>
+            <p className="text-slate-500 mb-6 leading-relaxed">
+              The <span className="font-bold text-slate-700">{job.title}</span> opening is currently deactivated and not accepting new applications.
+            </p>
+            <button
+              onClick={() => {
+                if (window.history.length > 1) {
+                  window.history.back();
+                } else {
+                  window.location.href = '/';
+                }
+              }}
+              className="w-full py-3 px-6 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl transition-all cursor-pointer border-none"
+            >
+              Go Back
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans selection:bg-indigo-100 selection:text-indigo-900">
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 py-12 md:py-16">
@@ -251,9 +358,11 @@ export default function JobApplicationPage() {
               <div className="w-24 h-24 rounded-full bg-gradient-to-br from-emerald-400 to-teal-500 flex items-center justify-center mx-auto mb-8 shadow-lg shadow-emerald-200">
                 <CheckCircle2 size={48} className="text-white" />
               </div>
-              <h2 className="text-4xl font-black text-slate-800 mb-4 tracking-tight">Application Submitted!</h2>
+              <h2 className="text-4xl font-black text-slate-800 mb-4 tracking-tight">
+                {wasUpdated ? 'Application Updated!' : 'Application Submitted!'}
+              </h2>
               <p className="text-lg text-slate-500 mb-8 leading-relaxed max-w-lg mx-auto">
-                Thank you for applying to the <span className="font-bold text-slate-700">{job.title}</span> position. Our recruiting team will review your resume and contact you soon.
+                Thank you for {wasUpdated ? 'updating your application for' : 'applying to'} the <span className="font-bold text-slate-700">{job.title}</span> position. Our recruiting team will review your resume and contact you soon.
               </p>
               <button 
                 onClick={() => { window.location.href = 'https://www.google.com'; }}
@@ -341,6 +450,13 @@ export default function JobApplicationPage() {
                 {error && (
                   <div className="mb-8 p-4 bg-rose-50 border border-rose-200 text-rose-600 rounded-xl font-semibold text-sm flex items-start gap-3">
                     <AlertCircle className="shrink-0 mt-0.5 text-rose-500" size={16} /> {error}
+                  </div>
+                )}
+
+                {duplicateInfo?.exists && !showDuplicatePrompt && (
+                  <div className="mb-6 p-4 bg-indigo-50/80 border border-indigo-200 text-indigo-900 rounded-xl font-semibold text-sm flex items-center gap-3">
+                    <AlertTriangle className="shrink-0 text-[#4F46E5]" size={17} />
+                    <span>Candidate already exists</span>
                   </div>
                 )}
 
@@ -659,6 +775,14 @@ export default function JobApplicationPage() {
           </div>
         )}
       </main>
+
+      <DuplicateApplicationPrompt
+        isOpen={showDuplicatePrompt}
+        existingApplication={duplicateInfo?.existing_application}
+        submitting={submitting}
+        onCancel={() => setShowDuplicatePrompt(false)}
+        onProceed={() => submitApplication(true)}
+      />
     </div>
   );
 }

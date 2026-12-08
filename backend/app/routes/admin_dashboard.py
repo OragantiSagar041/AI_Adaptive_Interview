@@ -2090,6 +2090,29 @@ async def invalidate_dashboard_stats_cache(current_admin: dict, admin_id: Option
                 pass
 
 
+def invalidate_company_stats_cache_sync(company_id: Optional[str]) -> None:
+    """Synchronously clear company-scoped stats caches after decision updates."""
+    prefix = f"dashboard_stats:{company_id or ''}:"
+    for key in [k for k in list(_LOCAL_DASHBOARD_CACHE.keys()) if k.startswith(prefix)]:
+        _LOCAL_DASHBOARD_CACHE.pop(key, None)
+
+    async def _clear_redis():
+        from app.db.redis_manager import manager
+        if not manager.redis:
+            return
+        try:
+            async for k in manager.redis.scan_iter(match=f"{prefix}*"):
+                await manager.redis.delete(k)
+        except Exception:
+            pass
+
+    if MAIN_LOOP and MAIN_LOOP.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(_clear_redis(), MAIN_LOOP)
+        except Exception:
+            pass
+
+
 @router.get("/admin/dashboard-stats")
 @router.get("/api/admin/dashboard-stats")
 async def get_dashboard_stats(admin_id: Optional[str] = None, current_admin: dict = Depends(get_current_admin_details)):

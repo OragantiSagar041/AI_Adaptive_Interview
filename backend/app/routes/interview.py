@@ -577,6 +577,16 @@ def sync_session_to_application(link_id: str):
                 "hireiq_final_result": session.get("decision") or "pending",
                 "detected_accent": session.get("detected_accent") or "Unknown"
             }
+
+            for audit_key in (
+                "decision_by_name", "decision_by_id", "decision_by_role", "decision_at",
+                "last_action_by_name", "last_action_by_id", "last_action_by_role", "last_action_at",
+                "approved_by", "approved_by_id", "approved_by_role", "approved_at",
+                "rejected_by", "rejected_by_id", "rejected_by_role", "rejected_at", "rejection_reason",
+                "pending_by", "pending_by_id", "pending_by_role", "pending_at",
+            ):
+                if audit_key in session:
+                    update_fields[audit_key] = session.get(audit_key)
             
             if session.get("status") == "completed":
                 if avg_score is not None:

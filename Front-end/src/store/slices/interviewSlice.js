@@ -1,6 +1,6 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit'
 import axios from 'axios'
-import { loadDashboardData } from './dashboardSlice'
+import { loadDashboardData, loadSuperAdminDashboard } from './dashboardSlice'
 
 export const handleOpenScorecard = createAsyncThunk(
   'interview/openScorecard',
@@ -56,7 +56,7 @@ export const handleUpdateDecision = createAsyncThunk(
   'interview/updateDecision',
   async ({ linkId, decision, talent_pool_status, rejection_reason }, { getState, dispatch, rejectWithValue }) => {
     try {
-      const { API_BASE_URL, token } = getState().auth
+      const { API_BASE_URL, token, role, adminUser } = getState().auth
       const payload = { link_id: linkId, decision }
       if (talent_pool_status !== undefined && talent_pool_status !== null && talent_pool_status !== '') {
         payload.talent_pool_status = talent_pool_status
@@ -64,11 +64,43 @@ export const handleUpdateDecision = createAsyncThunk(
       if (rejection_reason !== undefined && rejection_reason !== null) {
         payload.rejection_reason = rejection_reason
       }
-      await axios.post(`${API_BASE_URL}/admin/update-decision`, payload, {
+      const res = await axios.post(`${API_BASE_URL}/admin/update-decision`, payload, {
         headers: { Authorization: `Bearer ${token}` }
       })
-      dispatch(loadDashboardData())
-      return { linkId, decision, rejection_reason }
+      const data = res?.data || {}
+      const actorName = data.decision_by_name || adminUser?.name || adminUser?.username || 'Admin'
+      const actorId = data.decision_by_id || adminUser?.id || adminUser?._id || null
+      const decNorm = String(decision || '').trim().toLowerCase()
+      const nowIso = data.decision_at || new Date().toISOString()
+
+      const updatedFields = {
+        linkId,
+        decision,
+        talent_pool_status,
+        rejection_reason: data.rejection_reason ?? (decNorm === 'rejected' ? (rejection_reason || null) : null),
+        decision_by_name: actorName,
+        decision_by_id: actorId,
+        decision_by_role: data.decision_by_role || role || 'admin',
+        decision_at: nowIso,
+        last_action_by_name: data.last_action_by_name || actorName,
+        approved_by: data.approved_by ?? (['selected', 'hired', 'approved'].includes(decNorm) ? actorName : null),
+        approved_by_id: data.approved_by_id ?? (['selected', 'hired', 'approved'].includes(decNorm) ? actorId : null),
+        approved_at: data.approved_at ?? (['selected', 'hired', 'approved'].includes(decNorm) ? nowIso : null),
+        rejected_by: data.rejected_by ?? (decNorm === 'rejected' ? actorName : null),
+        rejected_by_id: data.rejected_by_id ?? (decNorm === 'rejected' ? actorId : null),
+        rejected_at: data.rejected_at ?? (decNorm === 'rejected' ? nowIso : null),
+        pending_by: data.pending_by ?? (['pending', 'reconsidered', ''].includes(decNorm) ? actorName : null),
+        pending_by_id: data.pending_by_id ?? (['pending', 'reconsidered', ''].includes(decNorm) ? actorId : null),
+        pending_at: data.pending_at ?? (['pending', 'reconsidered', ''].includes(decNorm) ? nowIso : null),
+      }
+
+      if (role === 'superadmin' || role === 'super_admin' || role === 'master') {
+        const selectedAdminFilter = getState().dashboard?.selectedAdminFilter || null
+        dispatch(loadSuperAdminDashboard({ adminFilter: selectedAdminFilter }))
+      } else {
+        dispatch(loadDashboardData())
+      }
+      return updatedFields
     } catch (err) {
       const errorMsg = err.response?.data?.detail || err.response?.data?.message || err.message || 'Failed to update decision'
       return rejectWithValue(typeof errorMsg === 'object' ? JSON.stringify(errorMsg) : errorMsg)

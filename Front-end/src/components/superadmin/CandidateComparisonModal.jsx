@@ -617,7 +617,7 @@ export default function CandidateComparisonModal({
                 type="button"
                 onClick={closeTiedComparison}
                 className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-secondary hover:bg-muted text-foreground font-bold text-xs border border-border shadow-2xs transition-all cursor-pointer shrink-0"
-                title="Return to full Candidate Comparison view"
+                title="Return to full Candidate Pipeline view"
               >
                 <ArrowLeft size={16} />
                 <span>Back to All Candidates</span>
@@ -630,7 +630,7 @@ export default function CandidateComparisonModal({
             <div className="min-w-0">
               <div className="flex items-center gap-2.5 flex-wrap">
                 <h2 className="text-lg sm:text-xl font-black text-foreground tracking-tight truncate">
-                  {isTiedViewOpen ? 'Tied Candidates Comparison' : 'Candidate Comparison'}
+                  {isTiedViewOpen ? 'Tied Candidates Comparison' : 'Candidate Pipeline'}
                 </h2>
                 <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
                   {isTiedViewOpen ? 'Side-by-Side Analysis' : 'Resume-to-Job Matching'}
@@ -957,7 +957,7 @@ export default function CandidateComparisonModal({
               <div className="flex items-center justify-between gap-3 px-1 py-0.5 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-xs sm:text-sm font-extrabold text-foreground flex items-center gap-2">
-                    <span>Side-by-Side Candidate Comparison</span>
+                    <span>Candidate Pipeline</span>
                     <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
                       {comparedList.length} {comparedList.length === 1 ? 'candidate' : 'candidates'}
                     </span>
@@ -1035,7 +1035,7 @@ export default function CandidateComparisonModal({
                   className="overflow-x-auto overflow-y-visible pb-4 pt-1 custom-scrollbar cards-horizontal-scrollbar scroll-smooth focus:outline-none"
                   tabIndex={0}
                   role="region"
-                  aria-label="Candidate Comparison Cards Horizontal View"
+                  aria-label="Candidate Pipeline Cards Horizontal View"
                   style={{
                     WebkitOverflowScrolling: 'touch',
                     scrollbarWidth: 'auto',
@@ -1427,7 +1427,7 @@ export default function CandidateComparisonModal({
                     type="button"
                     onClick={closeTiedComparison}
                     className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-secondary hover:bg-muted text-foreground text-xs font-bold border border-border shadow-2xs transition-colors cursor-pointer"
-                    title="Return to full candidate comparison"
+                    title="Return to full candidate pipeline"
                   >
                     <ArrowLeft size={14} />
                     <span>Back to All Candidates</span>

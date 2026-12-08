@@ -12,6 +12,7 @@ import { candidateFetch } from '../utils/candidateAuth'
 import aiVideoUrl from '../assets/ai_avatar.mp4'
 import { useExitConfirmation } from '../hooks/useExitConfirmation'
 import { setupMonacoIntelliSense, MONACO_EDITOR_OPTIONS } from '../utils/monacoConfig'
+import { formatCodingValue } from './interview/interviewUtils'
 
 // ── Language config with brand colors ─────────────────────────────────────
 const LANGUAGES = [
@@ -798,13 +799,13 @@ export default function VoiceCodingRound({
 
             {/* Title */}
             <h2 className="text-base font-bold text-white leading-relaxed mb-4">
-              {question?.text || question?.codingTask?.title}
+              {formatCodingValue(question?.text || question?.codingTask?.title)}
             </h2>
 
             {/* Description */}
             {question?.codingTask?.description && (
               <p className="text-sm text-slate-300 leading-relaxed whitespace-pre-wrap mb-6">
-                {question.codingTask.description}
+                {formatCodingValue(question.codingTask.description)}
               </p>
             )}
 
@@ -817,7 +818,9 @@ export default function VoiceCodingRound({
                 </div>
                 <div className="bg-rose-500/5 border border-rose-500/15 rounded-lg p-3">
                   <p className="text-xs text-rose-300 leading-relaxed whitespace-pre-wrap font-mono">
-                    {question.codingTask.constraints}
+                    {Array.isArray(question.codingTask.constraints)
+                      ? question.codingTask.constraints.map(formatCodingValue).join('\n')
+                      : formatCodingValue(question.codingTask.constraints)}
                   </p>
                 </div>
               </div>
@@ -834,14 +837,14 @@ export default function VoiceCodingRound({
                   <div key={i} className="mb-2 bg-white/4 border border-white/8 rounded-lg p-3 text-xs font-mono">
                     <div className="mb-1">
                       <span className="text-slate-500 mr-1">Input:</span>
-                      <span className="text-emerald-300">{ex.input}</span>
+                      <span className="text-emerald-300">{formatCodingValue(ex?.input)}</span>
                     </div>
                     <div className="mb-1">
                       <span className="text-slate-500 mr-1">Output:</span>
-                      <span className="text-amber-300">{ex.output}</span>
+                      <span className="text-amber-300">{formatCodingValue(ex?.output)}</span>
                     </div>
-                    {ex.explanation && (
-                      <div className="text-slate-500 italic mt-1 text-[0.68rem]">// {ex.explanation}</div>
+                    {ex?.explanation && (
+                      <div className="text-slate-500 italic mt-1 text-[0.68rem]">// {formatCodingValue(ex.explanation)}</div>
                     )}
                   </div>
                 ))}

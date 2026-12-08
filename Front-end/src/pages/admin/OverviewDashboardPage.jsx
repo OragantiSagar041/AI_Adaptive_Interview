@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo, useCallback } from "react";
+import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import axios from "axios";
 import { useSelector, useDispatch } from "react-redux";
 import { useNavigate, useOutletContext } from "react-router-dom";
@@ -16,6 +16,7 @@ import CandidateDialog from '../../components/superadmin/CandidateDialog';
 import CallDetailsModal from "./CallDetailsModal";
 import { CandidateFilters } from "../../components/admin/AdminSubComponents";
 import Modal from "../../components/Modal";
+import TablePaginationFooter, { getPaginationMeta } from "../../components/TablePaginationFooter";
 
 import {
   Search,
@@ -80,7 +81,7 @@ const quickActions = [
   { label: "Create AI Interview", icon: Plus, path: "/admin/create-interview" },
   { label: "Upload Job Description", icon: FileUp, path: "/admin/create-interview" },
   { label: "Invite Candidates", icon: UserPlus, path: "/admin/interviews" },
-  { label: "View Analytics", icon: BarChart3, path: "/admin/dashboard" },
+  { label: "View Analytics", icon: BarChart3, action: "analytics" },
   { label: "Review Top Candidates", icon: Star, path: "/admin/qualified-candidates" },
   { label: "Schedule Interview", icon: CalendarIcon, path: "/admin/create-interview" },
 ];
@@ -93,6 +94,8 @@ const tintClasses = {
   warning: "bg-amber-500/15 dark:bg-amber-500/25 border border-amber-400/30 text-amber-600 dark:text-amber-400 shadow-xs",
   destructive: "bg-rose-500/15 dark:bg-rose-500/25 border border-rose-400/30 text-rose-600 dark:text-rose-400 shadow-xs",
 };
+
+const MODAL_PAGE_SIZE = 20;
 
 function initials(name) {
   if (!name) return "NA";
@@ -108,6 +111,8 @@ export default function OverviewDashboardPage(props = {}) {
   const [listModalCandidates, setListModalCandidates] = useState([]);
   const [listModalFilterType, setListModalFilterType] = useState(null);
   const [loadingModalRecords, setLoadingModalRecords] = useState(false);
+  const [modalPage, setModalPage] = useState(1);
+  const modalTableRef = useRef(null);
 
   // Keep these states so existing code (like activeFilter references) does not break
   const [activeActionFilter, setActiveActionFilter] = useState(null);
@@ -123,6 +128,8 @@ export default function OverviewDashboardPage(props = {}) {
 
   const [localLiveSession, setLocalLiveSession] = useState(null);
   const [localLiveOpen, setLocalLiveOpen] = useState(false);
+  const [analyticsModalOpen, setAnalyticsModalOpen] = useState(false);
+  const analyticsSectionRef = useRef(null);
   const { role: authRole, API_BASE_URL, token } = useSelector((state) => state.auth);
 
   const handleOpenRecordsModal = useCallback(async (filterType, title) => {
@@ -132,6 +139,7 @@ export default function OverviewDashboardPage(props = {}) {
     setListModalOpen(true);
     setLoadingModalRecords(true);
     setListModalCandidates([]);
+    setModalPage(1);
 
     try {
       const authToken = token || localStorage.getItem("token");
@@ -157,6 +165,26 @@ export default function OverviewDashboardPage(props = {}) {
     setSelectedCandidate(candidate);
     setListModalOpen(false);
   }, []);
+
+  const totalModalRecords = listModalCandidates.length;
+  const { safePage: safeModalPage, startIndex: modalStartIndex, endIndex: modalEndIndex } =
+    getPaginationMeta(totalModalRecords, modalPage, MODAL_PAGE_SIZE);
+
+  const paginatedModalCandidates = useMemo(
+    () => listModalCandidates.slice(modalStartIndex, modalEndIndex),
+    [listModalCandidates, modalStartIndex, modalEndIndex]
+  );
+
+  // Reset to page 1 when the records modal is dismissed (not temporarily hidden for candidate details)
+  useEffect(() => {
+    if (!listModalOpen && !selectedCandidate) {
+      setModalPage(1);
+    }
+  }, [listModalOpen, selectedCandidate]);
+
+  useEffect(() => {
+    modalTableRef.current?.scrollTo({ top: 0 });
+  }, [safeModalPage, listModalFilterType]);
   const dbStats = useSelector((state) => state.dashboard.dbStats);
   const candidates = useSelector((state) => state.candidates.candidates);
   const ongoingLiveCount = useSelector((state) => state.dashboard.ongoingLiveCount);
@@ -330,6 +358,68 @@ export default function OverviewDashboardPage(props = {}) {
     () => Math.max(...pipeline.map((p) => p.count), 1),
     [pipeline]
   );
+
+  const analyticsSummary = useMemo(() => {
+    const total = parseInt(dbStats?.total) || 0;
+    const completed = parseInt(dbStats?.completed) || 0;
+    const selected = parseInt(dbStats?.selected) || 0;
+    const rejected = parseInt(dbStats?.rejected) || 0;
+    const pending = parseInt(dbStats?.pending) || 0;
+    const avgScore = Math.round(parseFloat(dbStats?.avg_score) || 0);
+    const completionRate = total > 0 ? Math.round((completed / total) * 100) : 0;
+    const selectionRate = completed > 0 ? Math.round((selected / completed) * 100) : 0;
+
+    let high = 0;
+    let medium = 0;
+    let low = 0;
+    const roleMap = new Map();
+
+    (candidates || []).forEach((c) => {
+      const rawScore = parseFloat(c.score ?? c.avg_score);
+      const hasScore = !Number.isNaN(rawScore) && (rawScore > 0 || (c.status || "").toLowerCase() === "completed");
+      if (hasScore) {
+        if (rawScore >= 80) high += 1;
+        else if (rawScore >= 60) medium += 1;
+        else low += 1;
+      }
+
+      const roleName = c.interview_title || c.job_title || "General Interview";
+      const prev = roleMap.get(roleName) || { role: roleName, count: 0, scoreSum: 0, scoredCount: 0 };
+      prev.count += 1;
+      if (hasScore) {
+        prev.scoreSum += rawScore;
+        prev.scoredCount += 1;
+      }
+      roleMap.set(roleName, prev);
+    });
+
+    const scoredTotal = high + medium + low;
+    const topRoles = Array.from(roleMap.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 5)
+      .map((r) => ({
+        ...r,
+        avgScore: r.scoredCount > 0 ? Math.round(r.scoreSum / r.scoredCount) : 0,
+      }));
+
+    return {
+      total,
+      completed,
+      selected,
+      rejected,
+      pending,
+      avgScore,
+      completionRate,
+      selectionRate,
+      scoredTotal,
+      scoreBuckets: [
+        { label: "High Score (>= 80%)", count: high, color: "bg-emerald-500" },
+        { label: "Moderate (60% - 79%)", count: medium, color: "bg-indigo-500" },
+        { label: "Below 60%", count: low, color: "bg-amber-500" },
+      ],
+      topRoles,
+    };
+  }, [dbStats, candidates]);
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-900/50">
@@ -742,6 +832,7 @@ export default function OverviewDashboardPage(props = {}) {
         </section>
 
         {/* Recruiter Analytics */}
+        <div ref={analyticsSectionRef}>
         <Card className="border-border/60 p-6 shadow-[var(--shadow-card)] bg-white dark:bg-slate-800/60">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -783,6 +874,7 @@ export default function OverviewDashboardPage(props = {}) {
             ))}
           </div>
         </Card>
+        </div>
 
         {/* Activity + Quick Actions */}
         <section className="grid gap-4 lg:grid-cols-3">
@@ -825,8 +917,15 @@ export default function OverviewDashboardPage(props = {}) {
                   return (
                     <button
                       key={a.label}
-                      onClick={() => navigate(a.path)}
-                      className="group flex flex-col items-start gap-2 rounded-lg border border-border/60 bg-white dark:bg-slate-800/60 p-3 text-left transition-all hover:border-primary/50 hover:bg-primary/5 hover:shadow-sm"
+                      type="button"
+                      onClick={() => {
+                        if (a.action === "analytics") {
+                          setAnalyticsModalOpen(true);
+                        } else if (a.path) {
+                          navigate(a.path);
+                        }
+                      }}
+                      className="group cursor-pointer flex flex-col items-start gap-2 rounded-lg border border-border/60 bg-white dark:bg-slate-800/60 p-3 text-left transition-all hover:border-primary/50 hover:bg-primary/5 hover:shadow-sm"
                     >
                       <div className="grid h-8 w-8 place-items-center rounded-md bg-primary/10 text-primary group-hover:bg-primary group-hover:text-primary-foreground transition-colors">
                         <Icon className="h-4 w-4" />
@@ -868,21 +967,37 @@ export default function OverviewDashboardPage(props = {}) {
           onClose={() => {
             setListModalOpen(false);
             setListModalFilterType(null);
+            setModalPage(1);
           }}
           title={listModalTitle}
           subtitle="Matching candidate and interview records"
           maxWidth="max-w-3xl"
+          footer={
+            !loadingModalRecords && totalModalRecords > 0 ? (
+              <TablePaginationFooter
+                currentPage={safeModalPage}
+                totalItems={totalModalRecords}
+                pageSize={MODAL_PAGE_SIZE}
+                onPageChange={setModalPage}
+                singularLabel="record"
+                pluralLabel="records"
+              />
+            ) : null
+          }
         >
           {loadingModalRecords ? (
             <div className="flex flex-col items-center justify-center py-12">
               <div className="h-8 w-8 animate-spin rounded-full border-4 border-indigo-600 border-t-transparent" />
               <p className="mt-4 text-sm text-muted-foreground">Loading records from server...</p>
             </div>
-          ) : listModalCandidates.length > 0 ? (
-            <div className="overflow-x-auto">
+          ) : totalModalRecords > 0 ? (
+            <div
+              ref={modalTableRef}
+              className="max-h-[55vh] overflow-y-auto overflow-x-auto rounded-lg border border-slate-200/80 dark:border-slate-700/80"
+            >
               <table className="w-full text-sm text-left">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 text-xs font-semibold uppercase tracking-wider bg-slate-50 dark:bg-slate-900/50">
+                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900">
+                  <tr className="border-b border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 text-xs font-semibold uppercase tracking-wider">
                     <th className="px-4 py-3">Candidate</th>
                     <th className="px-4 py-3">Role</th>
                     <th className="px-4 py-3">AI Score</th>
@@ -890,8 +1005,8 @@ export default function OverviewDashboardPage(props = {}) {
                     <th className="px-4 py-3 text-right">Action</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {listModalCandidates.map((c) => (
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {paginatedModalCandidates.map((c) => (
                     <tr key={c.id || c._id} className="hover:bg-slate-50 dark:bg-slate-900/50 dark:hover:bg-slate-700">
                       <td className="px-4 py-3.5">
                         <div className="font-semibold text-slate-800 dark:text-slate-100">
@@ -969,6 +1084,139 @@ export default function OverviewDashboardPage(props = {}) {
             }}
           />
         )}
+        <Modal
+          isOpen={analyticsModalOpen}
+          onClose={() => setAnalyticsModalOpen(false)}
+          title="Recruiter & Pipeline Analytics"
+          subtitle="Real-time hiring funnel, completion rates, and AI score breakdown"
+          maxWidth="max-w-3xl"
+          footer={
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setAnalyticsModalOpen(false);
+                  analyticsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+                }}
+              >
+                Jump to Section
+              </Button>
+              <Button size="sm" onClick={() => setAnalyticsModalOpen(false)}>
+                Close
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Completion Rate</div>
+                <div className="mt-1 text-2xl font-bold tabular-nums">{analyticsSummary.completionRate}%</div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  {analyticsSummary.completed} of {analyticsSummary.total} screened
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Selection Rate</div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {analyticsSummary.selectionRate}%
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  {analyticsSummary.selected} selected
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Average AI Score</div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-indigo-600 dark:text-indigo-400">
+                  {analyticsSummary.avgScore}%
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  Across evaluated sessions
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3.5 bg-slate-50/70 dark:bg-slate-900/40">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Pending Review</div>
+                <div className="mt-1 text-2xl font-bold tabular-nums">{analyticsSummary.pending}</div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  {analyticsSummary.rejected} rejected
+                </div>
+              </div>
+            </div>
+
+            <div className="grid gap-5 md:grid-cols-2">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-4">
+                <h4 className="text-sm font-semibold">Pipeline Funnel</h4>
+                <p className="text-xs text-muted-foreground mb-3">Candidate volume across stages</p>
+                <div className="space-y-2.5">
+                  {pipeline.map((p) => {
+                    const pct = Math.round((p.count / maxPipeline) * 100);
+                    return (
+                      <div key={p.stage} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium">{p.stage}</span>
+                          <span className="font-semibold tabular-nums">{p.count.toLocaleString()}</span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                          <div
+                            className="h-full rounded-full transition-all"
+                            style={{ width: `${pct}%`, background: p.color }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-4">
+                <h4 className="text-sm font-semibold">AI Score Distribution</h4>
+                <p className="text-xs text-muted-foreground mb-3">
+                  {analyticsSummary.scoredTotal} scored candidate{analyticsSummary.scoredTotal === 1 ? "" : "s"}
+                </p>
+                <div className="space-y-2.5">
+                  {analyticsSummary.scoreBuckets.map((bucket) => {
+                    const pct = analyticsSummary.scoredTotal > 0
+                      ? Math.round((bucket.count / analyticsSummary.scoredTotal) * 100)
+                      : 0;
+                    return (
+                      <div key={bucket.label} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium">{bucket.label}</span>
+                          <span className="font-semibold tabular-nums">
+                            {bucket.count} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                          <div className={`h-full rounded-full ${bucket.color}`} style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {analyticsSummary.topRoles.length > 0 && (
+                  <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-700">
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2">
+                      Top Roles
+                    </h4>
+                    <div className="space-y-1.5">
+                      {analyticsSummary.topRoles.map((r) => (
+                        <div key={r.role} className="flex items-center justify-between text-xs">
+                          <span className="truncate pr-3 font-medium">{r.role}</span>
+                          <span className="shrink-0 text-muted-foreground tabular-nums">
+                            {r.count} candidate{r.count === 1 ? "" : "s"} · Avg {r.avgScore}%
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </Modal>
+
         {!handleOpenLiveStreamAction && (
           <LiveMonitorStreamModal
             isOpen={localLiveOpen}

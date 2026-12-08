@@ -6,7 +6,7 @@ Auto-split from routes.py lines 11880–12228.
 # ---------------------------------------------------------------------------
 # Standard library
 # ---------------------------------------------------------------------------
-import os, sys, io, json, hmac, math, uuid, html, time, random
+import os, sys, io, re, json, hmac, math, uuid, html, time, random
 import base64, shutil, hashlib, textwrap, asyncio, subprocess, tempfile
 import threading, traceback, logging
 from collections import defaultdict
@@ -97,6 +97,44 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+_INACTIVE_STATUS_VALUES = ("inactive", "deactivated", "closed")
+_INACTIVE_JOB_FILTER = {
+    "$or": [
+        {"is_active": False},
+        {"is_deactivated": True},
+        {"status": {"$in": ["Inactive", "inactive", "Deactivated", "deactivated", "Closed", "closed"]}},
+    ]
+}
+_ACTIVE_JOB_FILTER = {
+    "is_active": {"$ne": False},
+    "is_deactivated": {"$ne": True},
+    "status": {"$nin": ["Inactive", "inactive", "Deactivated", "deactivated", "Closed", "closed"]},
+}
+
+
+def _is_job_active(job: Optional[dict]) -> bool:
+    if not job:
+        return False
+    if job.get("is_active") is False or job.get("is_deactivated") is True:
+        return False
+    if str(job.get("status") or "").strip().lower() in _INACTIVE_STATUS_VALUES:
+        return False
+    return True
+
+
+def _normalize_job_status_fields(job: dict) -> dict:
+    active = _is_job_active(job)
+    job["is_active"] = active
+    job["status"] = "Active" if active else "Inactive"
+    job["is_deactivated"] = not active
+    return job
+
+
+class JobStatusUpdate(BaseModel):
+    is_active: Optional[bool] = None
+    status: Optional[str] = None
+
+
 @router.post("/api/jobs")
 @router.post("/jobs")
 def create_job(job: JobCreate, current_admin: dict = Depends(get_current_admin_details)):
@@ -124,6 +162,9 @@ def create_job(job: JobCreate, current_admin: dict = Depends(get_current_admin_d
     job_dict["job_id"] = job_id
     job_dict["created_at"] = datetime.now(timezone.utc).isoformat()
     job_dict["application_count"] = 0
+    job_dict["is_active"] = True
+    job_dict["status"] = "Active"
+    job_dict["is_deactivated"] = False
     
     result = jobs_collection.insert_one(job_dict)
     job_dict["_id"] = str(result.inserted_id)
@@ -132,7 +173,12 @@ def create_job(job: JobCreate, current_admin: dict = Depends(get_current_admin_d
 
 @router.get("/api/jobs")
 @router.get("/jobs")
-def get_admin_jobs(page: int = 1, limit: int = 20, current_admin: dict = Depends(get_current_admin_details)):
+def get_admin_jobs(
+    page: int = 1,
+    limit: int = 20,
+    status: Optional[str] = None,
+    current_admin: dict = Depends(get_current_admin_details),
+):
     # Validate and clamp pagination parameters
     if page < 1:
         raise HTTPException(status_code=400, detail="page must be >= 1")
@@ -141,28 +187,89 @@ def get_admin_jobs(page: int = 1, limit: int = 20, current_admin: dict = Depends
     skip = (page - 1) * limit
 
     role = current_admin.get("role")
-    admin_id = current_admin.get("admin_id")
     company_id = current_admin.get("company_id")
 
-    query = {}
+    base_query: Dict[str, Any] = {}
     if company_id:
-        query["company_id"] = company_id
+        base_query["company_id"] = company_id
         
     if role != "master":
-        query["admin_id"] = {"$in": _get_authorized_creator_ids(current_admin)}
+        base_query["admin_id"] = {"$in": _get_authorized_creator_ids(current_admin)}
+
+    all_total = jobs_collection.count_documents(base_query)
+    active_total = jobs_collection.count_documents({**base_query, **_ACTIVE_JOB_FILTER})
+    inactive_total = max(0, all_total - active_total)
+
+    status_norm = str(status or "all").strip().lower()
+    query: Dict[str, Any] = dict(base_query)
+    if status_norm == "active":
+        query.update(_ACTIVE_JOB_FILTER)
+    elif status_norm in ("inactive", "deactivated"):
+        query.update(_INACTIVE_JOB_FILTER)
+
     total_jobs = jobs_collection.count_documents(query)
     jobs = list(jobs_collection.find(query).sort("created_at", -1).skip(skip).limit(limit))
     for j in jobs:
         j["_id"] = str(j["_id"])
+        _normalize_job_status_fields(j)
     return {
         "status": "success", 
         "jobs": jobs,
+        "counts": {
+            "all": all_total,
+            "active": active_total,
+            "inactive": inactive_total,
+        },
         "pagination": {
             "page": page,
             "limit": limit,
             "total_jobs": total_jobs,
             "total_pages": (total_jobs + limit - 1) // limit if limit > 0 else 1
         }
+    }
+
+@router.patch("/api/jobs/{job_id}/status")
+@router.patch("/jobs/{job_id}/status")
+def toggle_job_status(
+    job_id: str,
+    payload: Optional[JobStatusUpdate] = None,
+    current_admin: dict = Depends(get_current_admin_details),
+):
+    """Activate or deactivate a job posting."""
+    job = _lookup_job_or_404(job_id)
+
+    allowed_ids = _get_authorized_creator_ids(current_admin)
+    if job.get("admin_id") and job.get("admin_id") not in allowed_ids and current_admin.get("role") != "master":
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    if payload is not None and payload.is_active is not None:
+        next_active = bool(payload.is_active)
+    elif payload is not None and payload.status is not None:
+        next_active = str(payload.status).strip().lower() not in _INACTIVE_STATUS_VALUES
+    else:
+        next_active = not _is_job_active(job)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    actor_name = current_admin.get("name") or current_admin.get("username") or "Admin"
+    actor_id = current_admin.get("admin_id")
+    next_status_label = "Active" if next_active else "Inactive"
+
+    update_fields = {
+        "is_active": next_active,
+        "status": next_status_label,
+        "is_deactivated": not next_active,
+        "status_updated_at": now_iso,
+        "status_updated_by": actor_name,
+        "status_updated_by_id": actor_id,
+        "updated_at": now_iso,
+    }
+    jobs_collection.update_one({"_id": job["_id"]}, {"$set": update_fields})
+
+    return {
+        "status": "success",
+        "job_id": job.get("job_id") or str(job["_id"]),
+        "is_active": next_active,
+        "job_status": next_status_label,
     }
 
 @router.put("/api/jobs/{job_id}")
@@ -220,14 +327,9 @@ def delete_job(job_id: str, current_admin: dict = Depends(get_current_admin_deta
 @router.get("/api/public/jobs/{job_id}")
 @router.get("/public/jobs/{job_id}")
 def get_public_job(job_id: str):
-    job = jobs_collection.find_one({"job_id": job_id})
-    if not job:
-        from bson import ObjectId
-        if ObjectId.is_valid(job_id):
-            job = jobs_collection.find_one({"_id": ObjectId(job_id)})
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = _lookup_job_or_404(job_id)
     job["_id"] = str(job["_id"])
+    _normalize_job_status_fields(job)
     return {"status": "success", "job": job}
 
 @router.get("/api/public/jobs/company/{company_id}")
@@ -259,9 +361,10 @@ def get_public_company_jobs(company_id: str):
     except Exception:
         admin_ids = [company_id]
         
-    # 3. Query jobs that belong to these admins (exactly how dashboard does it)
+    # 3. Query only active jobs that belong to these admins
     query = {
-        "admin_id": {"$in": admin_ids}
+        "admin_id": {"$in": admin_ids},
+        **_ACTIVE_JOB_FILTER,
     }
     
     jobs = list(jobs_collection.find(query).sort("created_at", -1))
@@ -270,6 +373,7 @@ def get_public_company_jobs(company_id: str):
     public_jobs = []
     for j in jobs:
         j["_id"] = str(j["_id"])
+        _normalize_job_status_fields(j)
         public_jobs.append(j)
         
     return {
@@ -315,6 +419,244 @@ def get_uploaded_cover_letter_file(filename: str):
     return FileResponse(file_path, media_type=media_type)
 
 
+def _lookup_job_or_404(job_id: str) -> dict:
+    """Resolve a job document by custom job_id or Mongo ObjectId."""
+    try:
+        job = jobs_collection.find_one({"job_id": job_id})
+        if not job and ObjectId.is_valid(job_id):
+            job = jobs_collection.find_one({"_id": ObjectId(job_id)})
+    except InvalidId:
+        job = None
+    except Exception as db_err:
+        logger.error(f"[JobApply] Database error looking up job {job_id}: {db_err}")
+        raise HTTPException(status_code=503, detail="Database temporarily unavailable. Please try again later.")
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+def _normalize_resume_fingerprint(resume_text: Optional[str]) -> Optional[str]:
+    """Compute a stable SHA-256 fingerprint for non-trivial normalized resume text."""
+    normalized = re.sub(r"\s+", " ", (resume_text or "")).strip().lower()
+    if len(normalized) < 40:
+        return None
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+async def _validate_and_extract_resume(resume_file: UploadFile) -> tuple[str, bytes, str, Optional[str]]:
+    """Validate uploaded resume size/signature and extract text in memory."""
+    from app.services.services import extract_text_from_file
+
+    resume_filename = resume_file.filename or "resume"
+    file_bytes = await resume_file.read()
+    if len(file_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Resume file size exceeds 5MB limit")
+
+    ext = os.path.splitext(resume_filename)[1].lower()
+    if ext not in [".pdf", ".docx", ".doc", ".txt"]:
+        raise HTTPException(status_code=400, detail="Invalid resume file type. Allowed: PDF, DOCX, DOC, TXT")
+
+    if len(file_bytes) >= 4:
+        header = file_bytes[:4]
+        is_valid_magic = (
+            (ext == ".pdf" and header == b"%PDF")
+            or (ext == ".docx" and header == b"PK\x03\x04")
+            or (ext == ".doc" and header == b"\xd0\xcf\x11\xe0")
+            or ext == ".txt"
+        )
+        if not is_valid_magic:
+            raise HTTPException(status_code=400, detail="File content does not match its extension signature")
+
+    resume_text = ""
+    if file_bytes:
+        try:
+            resume_text = extract_text_from_file(file_bytes, resume_filename) or ""
+        except Exception as e:
+            logger.error(f"Error extracting resume text: {e}", exc_info=True)
+    return resume_filename, file_bytes, resume_text, _normalize_resume_fingerprint(resume_text)
+
+
+def _persist_resume_bytes(file_bytes: bytes, resume_filename: str) -> str:
+    """Persist validated resume bytes to Cloudinary with local disk fallback."""
+    saved_resume_url = ""
+    if not file_bytes:
+        return saved_resume_url
+
+    try:
+        upload_res = cloudinary.uploader.upload(
+            file_bytes,
+            folder="job_resumes",
+            resource_type="raw",
+        )
+        if upload_res and upload_res.get("secure_url"):
+            saved_resume_url = upload_res.get("secure_url")
+            logger.info(f"[JobApply] Resume uploaded to Cloudinary: {saved_resume_url}")
+            return saved_resume_url
+    except Exception as cloud_err:
+        logger.warning(f"Cloudinary resume upload skipped/failed: {cloud_err}")
+
+    try:
+        unique_id = uuid.uuid4().hex[:10]
+        safe_name = f"{unique_id}_{os.path.basename(resume_filename)}"
+        local_path = os.path.join(UPLOAD_RESUMES_DIR, safe_name)
+        logger.info(f"[JobApply] Saving resume locally to: {local_path}")
+        with open(local_path, "wb") as f:
+            f.write(file_bytes)
+        saved_resume_url = f"/api/public/resumes/{safe_name}"
+        logger.info(f"[JobApply] Resume saved locally. URL: {saved_resume_url}")
+    except Exception as local_err:
+        logger.error(f"[JobApply] Local resume save FAILED: {local_err}", exc_info=True)
+        saved_resume_url = ""
+    return saved_resume_url
+
+
+def _find_existing_candidate_for_job(
+    actual_job_id: str,
+    email: Optional[str] = None,
+    resume_fingerprint: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Check job applications and job-linked sessions for matching email or resume profile."""
+    clean_email = (email or "").strip().lower()
+    email_regex = f"^{re.escape(clean_email)}$" if clean_email else None
+
+    email_app = None
+    resume_app = None
+    if email_regex:
+        email_app = job_applications_collection.find_one(
+            {
+                "job_id": actual_job_id,
+                "$or": [
+                    {"email": {"$regex": email_regex, "$options": "i"}},
+                    {"candidate_email": {"$regex": email_regex, "$options": "i"}},
+                ],
+            }
+        )
+
+    if resume_fingerprint:
+        resume_app = job_applications_collection.find_one(
+            {"job_id": actual_job_id, "resume_fingerprint": resume_fingerprint}
+        )
+        if not resume_app:
+            for doc in job_applications_collection.find(
+                {"job_id": actual_job_id},
+                {"_id": 1, "name": 1, "email": 1, "candidate_email": 1, "resume_text": 1, "resume_filename": 1, "applied_at": 1},
+            ):
+                if _normalize_resume_fingerprint(doc.get("resume_text")) == resume_fingerprint:
+                    resume_app = doc
+                    break
+
+    existing_session = None
+    session_email_hit = False
+    session_resume_hit = False
+    session_job_filter = {
+        "is_deactivated": {"$ne": True},
+        "$or": [{"job_id": actual_job_id}, {"job_code": actual_job_id}],
+    }
+    if email_regex:
+        existing_session = interview_sessions_collection.find_one(
+            {
+                **session_job_filter,
+                "$or": [
+                    {"candidate_email": {"$regex": email_regex, "$options": "i"}},
+                    {"email": {"$regex": email_regex, "$options": "i"}},
+                ],
+            }
+        )
+        if existing_session:
+            session_email_hit = True
+
+    if resume_fingerprint and not existing_session:
+        for sess in interview_sessions_collection.find(
+            session_job_filter,
+            {"_id": 1, "link_id": 1, "candidate_name": 1, "candidate_email": 1, "resume_text": 1, "created_at": 1},
+        ):
+            if _normalize_resume_fingerprint(sess.get("resume_text")) == resume_fingerprint:
+                existing_session = sess
+                session_resume_hit = True
+                break
+
+    existing_app = email_app or resume_app
+    email_matched = bool(email_app or session_email_hit)
+    resume_matched = bool(resume_app or session_resume_hit)
+    if email_matched and resume_matched:
+        match_type = "email_and_resume"
+    elif email_matched:
+        match_type = "email"
+    elif resume_matched:
+        match_type = "resume"
+    else:
+        match_type = None
+
+    summary = None
+    record = existing_app or existing_session
+    if record:
+        summary = {
+            "application_id": str(existing_app["_id"]) if existing_app else None,
+            "session_id": str(existing_session["_id"]) if existing_session else None,
+            "name": record.get("name") or record.get("candidate_name") or "",
+            "email": record.get("email") or record.get("candidate_email") or "",
+            "resume_filename": record.get("resume_filename"),
+            "applied_at": record.get("applied_at") or record.get("created_at"),
+        }
+
+    return {
+        "existing_app": existing_app,
+        "existing_session": existing_session,
+        "match_type": match_type,
+        "summary": summary,
+    }
+
+
+@router.post("/api/public/jobs/{job_id}/check-duplicate")
+@router.post("/public/jobs/{job_id}/check-duplicate")
+async def check_duplicate_job_application(
+    job_id: str,
+    request: Request,
+    email: Optional[str] = Form(None),
+    resume_text: Optional[str] = Form(None),
+    resume_file: Optional[UploadFile] = File(None),
+):
+    """Pre-check whether a candidate with this email or resume profile already applied for the job."""
+    job = _lookup_job_or_404(job_id)
+    if not _is_job_active(job):
+        raise HTTPException(
+            status_code=403,
+            detail="This job opening is currently inactive and not accepting applications.",
+        )
+    actual_job_id = job.get("job_id") or str(job["_id"])
+
+    content_type = request.headers.get("content-type", "").lower()
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+            email = body.get("email") or email
+            resume_text = body.get("resume_text") or resume_text
+        except Exception:
+            pass
+
+    resume_fp = _normalize_resume_fingerprint(resume_text)
+    if resume_file and resume_file.filename:
+        try:
+            _, _, extracted_text, extracted_fp = await _validate_and_extract_resume(resume_file)
+            if extracted_fp:
+                resume_fp = extracted_fp
+            if not email and extracted_text:
+                from app.services.resume_nlp_extractor import extract_candidate_info_nlp
+                parsed = extract_candidate_info_nlp(extracted_text) or {}
+                email = parsed.get("email") or email
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning(f"[JobApply] check-duplicate resume read warning: {e}")
+
+    dup = _find_existing_candidate_for_job(actual_job_id, email=email, resume_fingerprint=resume_fp)
+    return {
+        "exists": bool(dup["existing_app"] or dup["existing_session"]),
+        "match_type": dup["match_type"],
+        "existing_application": dup["summary"],
+    }
+
+
 @router.post("/api/public/jobs/{job_id}/apply")
 @router.post("/public/jobs/{job_id}/apply")
 async def apply_for_job(
@@ -326,29 +668,21 @@ async def apply_for_job(
     resume_url: Optional[str] = Form(None),
     linkedin_url: Optional[str] = Form(None),
     cover_letter: Optional[str] = Form(None),
+    overwrite: Optional[str] = Form(None),
     resume_file: Optional[UploadFile] = File(None),
     cover_letter_file: Optional[UploadFile] = File(None),
 ):
     """
     Accept a job application submitted as multipart/form-data with file uploads
-    or as JSON. Validates the job exists, extracts text from uploaded resumes/cover letters,
-    persists the application document, and increments application_count.
+    or as JSON. Detects existing candidate applications by email or resume profile,
+    pauses for user confirmation unless overwrite=true, and persists/updates the record.
     """
-    try:
-        job = jobs_collection.find_one({"job_id": job_id})
-        if not job:
-            from bson import ObjectId
-            if ObjectId.is_valid(job_id):
-                job = jobs_collection.find_one({"_id": ObjectId(job_id)})
-    except InvalidId:
-        pass # Ignore InvalidId and proceed to 404
-    except Exception as db_err:
-        logger.error(f"[JobApply] Database error looking up job {job_id}: {db_err}")
-        raise HTTPException(status_code=503, detail="Database temporarily unavailable. Please try again later.")
-
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
+    job = _lookup_job_or_404(job_id)
+    if not _is_job_active(job):
+        raise HTTPException(
+            status_code=403,
+            detail="This job opening is currently inactive and not accepting applications.",
+        )
     actual_job_id = job.get("job_id") or str(job["_id"])
 
     # Fallback to JSON payload if request was application/json
@@ -362,90 +696,58 @@ async def apply_for_job(
             resume_url = body.get("resume_url") or resume_url
             linkedin_url = body.get("linkedin_url") or linkedin_url
             cover_letter = body.get("cover_letter") or cover_letter
+            if overwrite is None and body.get("overwrite") is not None:
+                overwrite = str(body.get("overwrite"))
         except Exception:
             pass
 
     if not name or not email:
         raise HTTPException(status_code=422, detail="Name and email are required to apply")
 
+    confirm_overwrite = str(overwrite or "").strip().lower() in ("1", "true", "yes")
+
     from app.services.services import extract_text_from_file
 
     resume_filename = None
+    resume_bytes = b""
     resume_text = ""
+    resume_fingerprint = None
     saved_resume_url = (resume_url or "").strip()
 
-    # Process uploaded resume file
+    # Validate and extract resume text in memory before checking duplicates or uploading
     if resume_file and resume_file.filename:
-        resume_filename = resume_file.filename
-        try:
-            file_bytes = await resume_file.read()
-            if len(file_bytes) > 5 * 1024 * 1024:
-                raise HTTPException(status_code=400, detail="Resume file size exceeds 5MB limit")
-            
-            # Simple magic byte / extension check
-            ext = os.path.splitext(resume_filename)[1].lower()
-            if ext not in ['.pdf', '.docx', '.doc', '.txt']:
-                raise HTTPException(status_code=400, detail="Invalid resume file type. Allowed: PDF, DOCX, DOC, TXT")
-            
-            if len(file_bytes) >= 4:
-                header = file_bytes[:4]
-                is_valid_magic = False
-                if ext == '.pdf' and header == b'%PDF':
-                    is_valid_magic = True
-                elif ext == '.docx' and header == b'PK\x03\x04':
-                    is_valid_magic = True
-                elif ext == '.doc' and header == b'\xd0\xcf\x11\xe0':
-                    is_valid_magic = True
-                elif ext == '.txt':
-                    is_valid_magic = True
-                
-                if not is_valid_magic:
-                    raise HTTPException(status_code=400, detail="File content does not match its extension signature")
-                
-            if file_bytes:
-                # Extract text
-                extracted = extract_text_from_file(file_bytes, resume_filename)
-                if extracted:
-                    resume_text = extracted
+        resume_filename, resume_bytes, resume_text, resume_fingerprint = await _validate_and_extract_resume(resume_file)
 
-                # Upload to Cloudinary or save locally
-                cloud_uploaded = False
-                try:
-                    upload_res = cloudinary.uploader.upload(
-                        file_bytes,
-                        folder="job_resumes",
-                        resource_type="raw"
-                    )
-                    if upload_res and upload_res.get("secure_url"):
-                        saved_resume_url = upload_res.get("secure_url")
-                        cloud_uploaded = True
-                        logger.info(f"[JobApply] Resume uploaded to Cloudinary: {saved_resume_url}")
-                except Exception as cloud_err:
-                    logger.warning(f"Cloudinary resume upload skipped/failed: {cloud_err}")
+    dup = _find_existing_candidate_for_job(actual_job_id, email=email, resume_fingerprint=resume_fingerprint)
+    existing_app = dup["existing_app"]
+    existing_session = dup["existing_session"]
 
-                if not cloud_uploaded:
-                    try:
-                        unique_id = uuid.uuid4().hex[:10]
-                        safe_name = f"{unique_id}_{os.path.basename(resume_filename)}"
-                        local_path = os.path.join(UPLOAD_RESUMES_DIR, safe_name)
-                        logger.info(f"[JobApply] Saving resume locally to: {local_path}")
-                        with open(local_path, "wb") as f:
-                            f.write(file_bytes)
-                        saved_resume_url = f"/api/public/resumes/{safe_name}"
-                        logger.info(f"[JobApply] Resume saved locally. URL: {saved_resume_url}")
-                    except Exception as local_err:
-                        logger.error(f"[JobApply] Local resume save FAILED: {local_err}", exc_info=True)
-                        saved_resume_url = ""
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Error processing uploaded resume file: {e}", exc_info=True)
-            saved_resume_url = ""
+    if (existing_app or existing_session) and not confirm_overwrite:
+        return {
+            "status": "duplicate",
+            "requires_confirmation": True,
+            "match_type": dup["match_type"],
+            "message": "Candidate already exists with this email/resume. Do you want to update your existing application and proceed?",
+            "existing_application": dup["summary"],
+        }
+
+    # Persist resume file now that duplicate check passed or overwrite was confirmed
+    if resume_bytes and resume_filename:
+        saved_resume_url = _persist_resume_bytes(resume_bytes, resume_filename) or saved_resume_url
 
     # If saved_resume_url is a bare filename (not a URL or path), clear it
     if saved_resume_url and not saved_resume_url.startswith(('http://', 'https://', '/')):
         logger.warning(f"[JobApply] Clearing invalid resume_url (bare filename): '{saved_resume_url}'")
         saved_resume_url = ""
+
+    # Preserve existing resume fields if overwriting without a newly uploaded file/url
+    if existing_app and not saved_resume_url:
+        saved_resume_url = existing_app.get("resume_url") or ""
+    if existing_app and not resume_text:
+        resume_text = existing_app.get("resume_text") or ""
+        resume_fingerprint = resume_fingerprint or existing_app.get("resume_fingerprint") or _normalize_resume_fingerprint(resume_text)
+    if existing_app and not resume_filename:
+        resume_filename = existing_app.get("resume_filename")
 
     # Process uploaded cover letter file
     cover_letter_filename = None
@@ -497,6 +799,7 @@ async def apply_for_job(
         except Exception as p_err:
             logger.warning(f"[JobApply] NLP info extraction error: {p_err}")
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     app_dict = {
         "job_id": actual_job_id,
         "company_id": job.get("company_id"),
@@ -509,6 +812,7 @@ async def apply_for_job(
         "resume_url": saved_resume_url,
         "resume_filename": resume_filename,
         "resume_text": resume_text,
+        "resume_fingerprint": resume_fingerprint,
         "linkedin_url": linkedin_url or (parsed_info.get("linkedin_url") if isinstance(parsed_info, dict) else "") or "",
         "skills": parsed_info.get("skills", []) if isinstance(parsed_info, dict) else [],
         "experience": parsed_info.get("experience", "") if isinstance(parsed_info, dict) else "",
@@ -518,11 +822,50 @@ async def apply_for_job(
         "cover_letter": cover_letter or "",
         "cover_letter_url": cover_letter_url,
         "cover_letter_filename": cover_letter_filename,
-        "status": "Pending Review",
-        "applied_at": datetime.now(timezone.utc).isoformat(),
+        "status": existing_app.get("status") if existing_app else "Pending Review",
+        "applied_at": now_iso,
+        "updated_at": now_iso,
     }
 
+    session_sync_fields = {
+        "candidate_name": name,
+        "candidate_email": email,
+        "candidate_phone": phone or "",
+        "updated_at": now_iso,
+    }
+    if resume_text:
+        session_sync_fields["resume_text"] = resume_text
+    if saved_resume_url:
+        session_sync_fields["resume_url"] = saved_resume_url
+
+    if existing_app:
+        job_applications_collection.update_one(
+            {"_id": existing_app["_id"]},
+            {"$set": app_dict},
+        )
+        app_id_str = str(existing_app["_id"])
+        session_filter = (
+            {"_id": existing_session["_id"]}
+            if existing_session
+            else {"application_id": app_id_str}
+        )
+        interview_sessions_collection.update_many(session_filter, {"$set": session_sync_fields})
+        logger.info(f"[JobApply] Overwrote existing application for job_id={actual_job_id} by {email}, _id={app_id_str}")
+        return {
+            "status": "success",
+            "updated": True,
+            "message": "Application updated successfully",
+            "application_id": app_id_str,
+            "resume_url": saved_resume_url,
+            "resume_filename": resume_filename,
+        }
+
     result = job_applications_collection.insert_one(app_dict)
+    if existing_session:
+        interview_sessions_collection.update_one(
+            {"_id": existing_session["_id"]},
+            {"$set": session_sync_fields},
+        )
     # Atomically increment application_count on the parent job
     jobs_collection.update_one(
         {"_id": job["_id"]},
@@ -531,6 +874,7 @@ async def apply_for_job(
     logger.info(f"[JobApply] New application for job_id={actual_job_id} by {email}, _id={result.inserted_id}")
     return {
         "status": "success",
+        "updated": False,
         "message": "Application submitted successfully",
         "application_id": str(result.inserted_id),
         "resume_url": saved_resume_url,
@@ -779,27 +1123,42 @@ def get_job_matching_candidates(job_id: str, current_admin: dict = Depends(get_c
     from bson import ObjectId
 
     # 1. Job applications across jobs in this company / organization
-    comp_jobs = list(jobs_collection.find({"company_id": target_company_id})) if target_company_id else []
+    comp_jobs = list(jobs_collection.find({"company_id": target_company_id}, {"job_id": 1})) if target_company_id else []
     comp_job_ids = [j.get("job_id") for j in comp_jobs if j.get("job_id")]
     if actual_job_id not in comp_job_ids:
         comp_job_ids.append(actual_job_id)
 
     app_query = {"job_id": {"$in": comp_job_ids}} if comp_job_ids else {"job_id": actual_job_id}
-    for a in job_applications_collection.find(app_query).sort("applied_at", -1):
+    app_projection = {
+        "job_id": 1,
+        "name": 1,
+        "email": 1,
+        "phone": 1,
+        "resume_text": 1,
+        "resume_url": 1,
+        "linkedin_url": 1,
+        "applied_at": 1,
+        "current_company": 1,
+        "experience": 1,
+        "education": 1,
+    }
+    remote_fetches = 0
+    for a in job_applications_collection.find(app_query, app_projection).sort("applied_at", -1):
         email = (a.get("email") or "").strip().lower()
         name = (a.get("name") or "").strip()
         phone = (a.get("phone") or "").strip()
         rt = a.get("resume_text") or ""
 
-        # If resume_text is empty but resume_url exists, attempt parsing
+        # If resume_text is empty but resume_url exists, attempt parsing (bounded remote fetches)
         if not rt and a.get("resume_url"):
             r_url = a.get("resume_url")
             try:
                 if os.path.exists(r_url):
                     with open(r_url, "rb") as f:
                         rt = extract_text_from_file(f.read(), r_url)
-                elif r_url.startswith("http://") or r_url.startswith("https://"):
-                    resp = requests.get(r_url, timeout=5)
+                elif (r_url.startswith("http://") or r_url.startswith("https://")) and remote_fetches < 5:
+                    remote_fetches += 1
+                    resp = requests.get(r_url, timeout=3)
                     if resp.status_code == 200:
                         rt = extract_text_from_file(resp.content, r_url)
                 if rt:
@@ -829,14 +1188,76 @@ def get_job_matching_candidates(job_id: str, current_admin: dict = Depends(get_c
             "source": "job_application",
         }
 
-    # 2. Central candidate repository from interview_sessions
-    sess_query = {"is_deactivated": {"$ne": True}}
+    # 2. Central candidate repository from interview_sessions (server-side dedup + projection avoids 45s Atlas timeouts)
+    sess_query = {
+        "is_deactivated": {"$ne": True},
+        "created_by": {"$ne": "load_tester"},
+        "resume_text": {"$exists": True, "$ne": ""},
+    }
     if target_company_id and admin_role != "master":
         sess_query["company_id"] = target_company_id
     elif admin_role != "master":
         sess_query["created_by"] = {"$in": allowed_ids}
 
-    for s in interview_sessions_collection.find(sess_query).sort("created_at", -1):
+    sess_pipeline = [
+        {"$match": sess_query},
+        {"$sort": {"created_at": -1}},
+        {
+            "$group": {
+                "_id": {
+                    "$let": {
+                        "vars": {
+                            "em": {"$toLower": {"$trim": {"input": {"$ifNull": ["$candidate_email", ""]}}}},
+                            "ph": {"$trim": {"input": {"$ifNull": ["$candidate_phone", ""]}}},
+                            "nm": {"$toLower": {"$trim": {"input": {"$ifNull": ["$candidate_name", ""]}}}},
+                        },
+                        "in": {
+                            "$cond": [
+                                {"$ne": ["$$em", ""]},
+                                "$$em",
+                                {
+                                    "$cond": [
+                                        {"$ne": ["$$ph", ""]},
+                                        {"$concat": ["phone_", "$$ph"]},
+                                        {"$concat": ["name_", "$$nm"]},
+                                    ]
+                                },
+                            ]
+                        },
+                    }
+                },
+                "doc_id": {"$first": "$_id"},
+                "candidate_email": {"$first": "$candidate_email"},
+                "candidate_name": {"$first": "$candidate_name"},
+                "candidate_phone": {"$first": "$candidate_phone"},
+                "created_by": {"$first": "$created_by"},
+                "resume_text": {"$first": {"$substrCP": [{"$ifNull": ["$resume_text", ""]}, 0, 12000]}},
+                "current_company": {"$first": "$current_company"},
+                "created_at": {"$first": "$created_at"},
+            }
+        },
+        {"$sort": {"created_at": -1}},
+        {"$limit": 250},
+    ]
+
+    try:
+        sess_rows = list(interview_sessions_collection.aggregate(sess_pipeline, allowDiskUse=True))
+    except Exception as agg_err:
+        logger.warning(f"[MatchingCandidates] Aggregation fallback due to: {agg_err}")
+        sess_projection = {
+            "candidate_email": 1,
+            "candidate_name": 1,
+            "candidate_phone": 1,
+            "created_by": 1,
+            "resume_text": 1,
+            "current_company": 1,
+            "created_at": 1,
+        }
+        sess_rows = list(
+            interview_sessions_collection.find(sess_query, sess_projection).sort("created_at", -1).limit(250)
+        )
+
+    for s in sess_rows:
         email = (s.get("candidate_email") or "").strip().lower()
         name = (s.get("candidate_name") or "").strip()
         phone = (s.get("candidate_phone") or "").strip()
@@ -847,12 +1268,13 @@ def get_job_matching_candidates(job_id: str, current_admin: dict = Depends(get_c
             continue
 
         rt = s.get("resume_text") or ""
-        key = email if email else f"phone_{phone}" if phone else f"name_{name.lower()}" if name else str(s["_id"])
+        doc_oid = str(s.get("doc_id") or s.get("_id"))
+        key = email if email else f"phone_{phone}" if phone else f"name_{name.lower()}" if name else doc_oid
 
         if key not in candidates_by_key:
             candidates_by_key[key] = {
-                "_id": str(s["_id"]),
-                "id": str(s["_id"]),
+                "_id": doc_oid,
+                "id": doc_oid,
                 "name": name or "Candidate",
                 "candidate_name": name or "Candidate",
                 "email": email,
@@ -875,7 +1297,14 @@ def get_job_matching_candidates(job_id: str, current_admin: dict = Depends(get_c
     cand_query = {}
     if target_company_id and admin_role != "master":
         cand_query["company_id"] = target_company_id
-    for c in candidates_collection.find(cand_query):
+    cand_projection = {
+        "email": 1,
+        "name": 1,
+        "phone": 1,
+        "resume_text": 1,
+        "profile_text": 1,
+    }
+    for c in candidates_collection.find(cand_query, cand_projection).limit(250):
         email = (c.get("email") or "").strip().lower()
         name = (c.get("name") or "").strip()
         phone = (c.get("phone") or "").strip()

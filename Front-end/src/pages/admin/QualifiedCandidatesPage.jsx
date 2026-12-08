@@ -5,6 +5,9 @@ import axios from 'axios'
 import { formatShortDate, formatScore } from '../../utils/adminFormatters'
 import { loadAdminQualifiedCandidates, handleExportExcel } from '../../store/slices/candidatesSlice'
 import CandidateDialog from '../../components/superadmin/CandidateDialog'
+import TablePaginationFooter, { getPaginationMeta } from '../../components/TablePaginationFooter'
+
+const QUALIFIED_PAGE_SIZE = 10
 
 // Utility for concatenating classes
 const cn = (...classes) => classes.filter(Boolean).join(' ')
@@ -61,6 +64,7 @@ export default function QualifiedCandidatesPage() {
   const [search, setSearch] = useState("")
   const [jobFilter, setJobFilter] = useState("all")
   const [dateFilter, setDateFilter] = useState("")
+  const [currentPage, setCurrentPage] = useState(1)
 
 
 
@@ -92,6 +96,21 @@ export default function QualifiedCandidatesPage() {
       )
     })
   }, [search, jobFilter, dateFilter, qualifiedCandidates])
+
+  useEffect(() => {
+    setCurrentPage(1)
+  }, [search, jobFilter, pipelineFilter, dateFilter])
+
+  const { safePage, startIndex, endIndex } = getPaginationMeta(
+    filtered.length,
+    currentPage,
+    QUALIFIED_PAGE_SIZE
+  )
+
+  const paginatedCandidates = useMemo(
+    () => filtered.slice(startIndex, endIndex),
+    [filtered, startIndex, endIndex]
+  )
 
   const handleExportAction = () => {
     if (qualifiedCandidates.length === 0) {
@@ -241,7 +260,7 @@ export default function QualifiedCandidatesPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100/80">
-                {filtered.map((c) => {
+                {paginatedCandidates.map((c) => {
                   const scoreNum = Number(c.score ?? c.avg_score ?? 0)
                                     
                   return (
@@ -302,6 +321,15 @@ export default function QualifiedCandidatesPage() {
               </tbody>
             </table>
           </div>
+          <TablePaginationFooter
+            currentPage={safePage}
+            totalItems={filtered.length}
+            pageSize={QUALIFIED_PAGE_SIZE}
+            onPageChange={setCurrentPage}
+            singularLabel="candidate"
+            pluralLabel="candidates"
+            className="px-6 py-4 bg-slate-50/80 dark:bg-slate-900/50 border-t border-slate-200 dark:border-slate-700/60"
+          />
         </section>
       </main>
 

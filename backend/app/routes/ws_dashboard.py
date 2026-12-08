@@ -121,12 +121,23 @@ DASHBOARD_CANDIDATE_PROJECTION = {
     "is_deactivated": 1,
     "company_id": 1,
     "created_by": 1,
+    "created_by_name": 1,
     "talent_pool_status": 1,
     "rejection_reason": 1,
     "decision_at": 1,
     "rejected_at": 1,
     "decision_by_name": 1,
+    "decision_by_id": 1,
+    "approved_by": 1,
+    "approved_by_id": 1,
+    "approved_at": 1,
     "rejected_by": 1,
+    "rejected_by_id": 1,
+    "pending_by": 1,
+    "pending_by_id": 1,
+    "pending_at": 1,
+    "assigned_reviewer_name": 1,
+    "assigned_recruiter_name": 1,
     "last_action_by_name": 1,
     "admin_name": 1,
     "recording_path": 1,
@@ -200,6 +211,8 @@ def _format_dashboard_candidate(
 
     creator_id = c.get("created_by")
     creator = admin_map.get(str(creator_id)) if creator_id else None
+    if creator and not c.get("created_by_name"):
+        c["created_by_name"] = creator.get("name") or creator.get("username") or ""
     su_prefix = (creator.get("name") or creator.get("username") or "AD")[:2].upper() if creator else sa_prefix
     c_name = c.get("candidate_name") or "CA"
     ca_prefix = c_name[:2].upper()
@@ -221,6 +234,29 @@ async def _invalidate_dash_agg_cache(current_admin: dict, admin_id: Optional[str
                     await manager.redis.delete(key)
                 except Exception:
                     pass
+
+
+def invalidate_company_dash_caches_sync(company_id: Optional[str]) -> None:
+    """Synchronously clear company-scoped dashboard caches after decision mutations."""
+    prefix = f"dash_agg:{company_id or ''}:"
+    for key in [k for k in list(_LOCAL_DASH_AGG_CACHE.keys()) if k.startswith(prefix)]:
+        _LOCAL_DASH_AGG_CACHE.pop(key, None)
+
+    async def _clear_redis():
+        from app.db.redis_manager import manager
+        if not manager.redis:
+            return
+        try:
+            async for k in manager.redis.scan_iter(match=f"{prefix}*"):
+                await manager.redis.delete(k)
+        except Exception:
+            pass
+
+    if MAIN_LOOP and MAIN_LOOP.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(_clear_redis(), MAIN_LOOP)
+        except Exception:
+            pass
 
 
 @router.websocket("/api/ws/dashboard")
@@ -379,7 +415,16 @@ async def get_dashboard_aggregated_data(
             try:
                 apps = await asyncio.to_thread(lambda: list(job_applications_collection.find(
                     {"job_id": {"$in": job_ids}, "interest": {"$regex": "interested", "$options": "i"}},
-                    {"_id": 1, "job_id": 1, "name": 1, "email": 1, "score": 1, "phone": 1, "status": 1, "decision": 1, "talent_pool_status": 1, "job_title": 1, "applied_at": 1, "updated_at": 1, "created_at": 1}
+                    {
+                        "_id": 1, "job_id": 1, "name": 1, "email": 1, "score": 1, "phone": 1,
+                        "status": 1, "decision": 1, "talent_pool_status": 1, "job_title": 1,
+                        "applied_at": 1, "updated_at": 1, "created_at": 1,
+                        "decision_by_name": 1, "decision_by_id": 1, "decision_at": 1,
+                        "approved_by": 1, "approved_by_id": 1, "approved_at": 1,
+                        "rejected_by": 1, "rejected_by_id": 1, "rejected_at": 1,
+                        "pending_by": 1, "pending_by_id": 1, "pending_at": 1,
+                        "last_action_by_name": 1, "created_by_name": 1,
+                    }
                 )))
             except Exception as e:
                 logger.warning(f"Error fetching AI Calling candidates: {e}")
@@ -551,6 +596,20 @@ async def get_dashboard_aggregated_data(
                 "avg_score": score,
                 "created_at": app.get("applied_at") or app.get("updated_at") or datetime.now(timezone.utc).isoformat(),
                 "decision": app.get("decision") or "selected",
+                "decision_by_name": app.get("decision_by_name"),
+                "decision_by_id": app.get("decision_by_id"),
+                "decision_at": app.get("decision_at"),
+                "approved_by": app.get("approved_by"),
+                "approved_by_id": app.get("approved_by_id"),
+                "approved_at": app.get("approved_at"),
+                "rejected_by": app.get("rejected_by"),
+                "rejected_by_id": app.get("rejected_by_id"),
+                "rejected_at": app.get("rejected_at"),
+                "pending_by": app.get("pending_by"),
+                "pending_by_id": app.get("pending_by_id"),
+                "pending_at": app.get("pending_at"),
+                "last_action_by_name": app.get("last_action_by_name"),
+                "created_by_name": app.get("created_by_name"),
                 "talent_pool_status": app.get("talent_pool_status"),
                 "status": "completed",
                 "application_id": app_id,

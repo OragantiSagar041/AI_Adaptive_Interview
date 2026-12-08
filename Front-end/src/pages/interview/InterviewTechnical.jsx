@@ -11,6 +11,7 @@ import '../../Interview.css'
 import { motion } from 'framer-motion'
 import AccessDeniedScreen from '../../components/interview/AccessDeniedScreen'
 import { setupMonacoIntelliSense, MONACO_EDITOR_OPTIONS } from '../../utils/monacoConfig'
+import { formatCodingValue } from './interviewUtils'
 const MonacoEditor = lazy(() => import('@monaco-editor/react'))
 
 export const InterviewTechnical = () => {
@@ -484,20 +485,20 @@ export const InterviewTechnical = () => {
             </div>
             <div className="coding-problem-scroll" style={{ padding: '24px', flexGrow: 1, overflowY: 'auto', minHeight: '0', paddingBottom: '140px' }}>
               <h3 style={{ fontSize: '22px', fontWeight: '700', color: '#2c3e50', marginBottom: '12px', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>
-                1. {codingTask.title || 'Technical Assessment'}
+                1. {formatCodingValue(codingTask.title) || 'Technical Assessment'}
               </h3>
               <div style={{ height: '1px', backgroundColor: '#eef2f6', margin: '12px 0 20px 0' }}></div>
 
               {codingTask.description ? (
                 <div style={{ color: '#3c4d57', fontSize: '14.5px', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>
                   <div style={{ marginBottom: '20px', whiteSpace: 'pre-line' }}>
-                    {codingTask.description}
+                    {formatCodingValue(codingTask.description)}
                   </div>
 
                   {codingTask.input_format && (
                     <div style={{ marginBottom: '20px' }}>
                       <h4 style={{ fontWeight: '700', color: '#2c3e50', fontSize: '15px', marginTop: '20px', marginBottom: '8px', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>Input Format</h4>
-                      <p style={{ margin: 0, color: '#3c4d57', fontSize: '14px', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>{codingTask.input_format}</p>
+                      <p style={{ margin: 0, color: '#3c4d57', fontSize: '14px', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>{formatCodingValue(codingTask.input_format)}</p>
                     </div>
                   )}
 
@@ -506,11 +507,14 @@ export const InterviewTechnical = () => {
                       <h4 style={{ fontWeight: '700', color: '#2c3e50', fontSize: '15px', marginTop: '20px', marginBottom: '8px', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>Constraints</h4>
                       <ul style={{ margin: 0, paddingLeft: '20px', listStyleType: 'disc', color: '#3c4d57', fontSize: '14.5px', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>
                         {Array.isArray(codingTask.constraints) ? (
-                          codingTask.constraints.map((c, i) => (
-                            <li key={i} style={{ marginBottom: '6px', fontStyle: c.includes('<=') || c.includes('≤') ? 'italic' : 'normal' }}>{c}</li>
-                          ))
+                          codingTask.constraints.map((c, i) => {
+                            const constraintText = formatCodingValue(c)
+                            return (
+                              <li key={i} style={{ marginBottom: '6px', fontStyle: constraintText.includes('<=') || constraintText.includes('≤') ? 'italic' : 'normal' }}>{constraintText}</li>
+                            )
+                          })
                         ) : (
-                          <li style={{ marginBottom: '6px' }}>{codingTask.constraints}</li>
+                          <li style={{ marginBottom: '6px' }}>{formatCodingValue(codingTask.constraints)}</li>
                         )}
                       </ul>
                     </div>
@@ -519,7 +523,7 @@ export const InterviewTechnical = () => {
                   {codingTask.output_format && (
                     <div style={{ marginBottom: '20px' }}>
                       <h4 style={{ fontWeight: '700', color: '#2c3e50', fontSize: '15px', marginTop: '20px', marginBottom: '8px', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>Output Format</h4>
-                      <p style={{ margin: 0, color: '#3c4d57', fontSize: '14px', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>{codingTask.output_format}</p>
+                      <p style={{ margin: 0, color: '#3c4d57', fontSize: '14px', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>{formatCodingValue(codingTask.output_format)}</p>
                     </div>
                   )}
 
@@ -530,19 +534,19 @@ export const InterviewTechnical = () => {
                           <div>
                             <h5 style={{ fontWeight: '700', color: '#2c3e50', fontSize: '14px', marginBottom: '8px', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>Sample Input {idx + 1}</h5>
                             <pre style={{ background: '#f3f7f9', padding: '12px 16px', borderRadius: '4px', fontSize: '13px', color: '#2c3e50', fontFamily: 'Consolas, Monaco, "Andale Mono", monospace', overflowX: 'auto', margin: 0, border: 'none', lineHeight: '1.5', whiteSpace: 'pre-wrap' }}>
-                              {ex.input}
+                              {formatCodingValue(ex?.input)}
                             </pre>
                           </div>
                           <div>
                             <h5 style={{ fontWeight: '700', color: '#2c3e50', fontSize: '14px', marginBottom: '8px', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>Sample Output {idx + 1}</h5>
                             <pre style={{ background: '#f3f7f9', padding: '12px 16px', borderRadius: '4px', fontSize: '13px', color: '#2c3e50', fontFamily: 'Consolas, Monaco, "Andale Mono", monospace', overflowX: 'auto', margin: 0, border: 'none', lineHeight: '1.5', whiteSpace: 'pre-wrap' }}>
-                              {ex.output}
+                              {formatCodingValue(ex?.output)}
                             </pre>
                           </div>
-                          {ex.explanation && (
+                          {ex?.explanation && (
                             <div style={{ marginBottom: '12px' }}>
                               <h5 style={{ fontWeight: '700', color: '#2c3e50', fontSize: '14px', marginBottom: '4px', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>Explanation {idx + 1}</h5>
-                              <p style={{ margin: 0, fontSize: '14px', color: '#3c4d57', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>{ex.explanation}</p>
+                              <p style={{ margin: 0, fontSize: '14px', color: '#3c4d57', lineHeight: '1.6', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' }}>{formatCodingValue(ex.explanation)}</p>
                             </div>
                           )}
                         </div>
@@ -551,7 +555,7 @@ export const InterviewTechnical = () => {
                   )}
                 </div>
               ) : (
-                <p style={{ color: '#475569', lineHeight: '1.6', marginBottom: '24px' }}>{codingTask.text || codingTask.question || ''}</p>
+                <p style={{ color: '#475569', lineHeight: '1.6', marginBottom: '24px' }}>{formatCodingValue(codingTask.text || codingTask.question)}</p>
               )}
 
             </div>

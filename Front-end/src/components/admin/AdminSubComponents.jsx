@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { useDispatch, useSelector } from 'react-redux'
 import { Search, X, Download, Trash2, Video, Eye, Calendar, PhoneCall, Phone, Play } from 'lucide-react'
@@ -6,6 +6,27 @@ import Swal from 'sweetalert2'
 import Button from '../Button'
 import Badge from '../Badge'
 import { initiateAICall } from '../../store/slices/candidatesSlice'
+import { formatDateTime, parseDateStringToUtc } from '../../utils/adminFormatters'
+
+function formatAuditDateParts(value) {
+  if (!value) return null
+  const date = parseDateStringToUtc(value)
+  if (!date || Number.isNaN(date.getTime())) return null
+  return {
+    date: date.toLocaleDateString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'Asia/Kolkata'
+    }),
+    time: date.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'Asia/Kolkata'
+    })
+  }
+}
 
 export function CandidateFilters({
   searchTerm,
@@ -227,8 +248,56 @@ export function CandidateTable({
   setCurrentPage
 }) {
   const dispatch = useDispatch()
+  const adminUser = useSelector(state => state.auth?.adminUser)
   const [rescheduleModal, setRescheduleModal] = useState({ isOpen: false, session: null, newStart: '', newEnd: '', isSubmitting: false })
   const [callModal, setCallModal] = useState({ isOpen: false, session: null, phone: '', isSubmitting: false })
+  const [detailsPopover, setDetailsPopover] = useState(null)
+  const popoverCloseTimerRef = useRef(null)
+
+  const clearPopoverCloseTimer = () => {
+    if (popoverCloseTimerRef.current) {
+      clearTimeout(popoverCloseTimerRef.current)
+      popoverCloseTimerRef.current = null
+    }
+  }
+
+  const scheduleClosePopover = () => {
+    clearPopoverCloseTimer()
+    popoverCloseTimerRef.current = setTimeout(() => {
+      setDetailsPopover(prev => (prev?.pinned ? prev : null))
+    }, 150)
+  }
+
+  const openDetailsPopover = (session, targetEl, pinned = false) => {
+    clearPopoverCloseTimer()
+    if (!targetEl) return
+    const rect = targetEl.getBoundingClientRect()
+    const popoverWidth = 264
+    const left = Math.max(12, Math.min(rect.right - popoverWidth, window.innerWidth - popoverWidth - 12))
+    const placeAbove = rect.bottom + 240 > window.innerHeight && rect.top > 240
+    const top = placeAbove ? rect.top - 8 : rect.bottom + 8
+    setDetailsPopover({ session, top, left, placeAbove, pinned })
+  }
+
+  useEffect(() => {
+    if (!detailsPopover) return
+    const handleDismiss = (e) => {
+      if (e.type === 'keydown' && e.key !== 'Escape') return
+      if (e.type === 'mousedown' && e.target.closest?.('[data-details-popover], [data-details-trigger]')) return
+      setDetailsPopover(null)
+    }
+    const handleScroll = () => setDetailsPopover(null)
+    document.addEventListener('mousedown', handleDismiss)
+    document.addEventListener('keydown', handleDismiss)
+    window.addEventListener('scroll', handleScroll, true)
+    return () => {
+      document.removeEventListener('mousedown', handleDismiss)
+      document.removeEventListener('keydown', handleDismiss)
+      window.removeEventListener('scroll', handleScroll, true)
+    }
+  }, [detailsPopover])
+
+  useEffect(() => () => clearPopoverCloseTimer(), [])
 
   const handleCallClick = (session) => {
     setCallModal({
@@ -248,6 +317,13 @@ export function CandidateTable({
         })
     }
   }
+
+  const getCreatorName = (session) =>
+    session?.created_by_name ||
+    session?.admin_name ||
+    (adminUser && (adminUser._id === session?.created_by || adminUser.id === session?.created_by)
+      ? (adminUser.name || adminUser.username || '')
+      : '')
 
   return (
     <>
@@ -273,7 +349,10 @@ export function CandidateTable({
               </th>
               <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider px-4">Candidate</th>
               <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider px-4">Date Created</th>
+              <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider px-4 whitespace-nowrap">Created By</th>
               <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider px-4">Status</th>
+              <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider px-4">Started At</th>
+              <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider px-4">Details</th>
               <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider px-4">Score</th>
               <th className="py-3.5 bg-slate-50 text-slate-500 font-semibold uppercase text-[0.72rem] tracking-wider pr-6 text-right px-4">Action</th>
             </tr>
@@ -281,7 +360,7 @@ export function CandidateTable({
           <tbody className="divide-y divide-[#eef2f7]">
             {paginatedCandidates.length === 0 ? (
               <tr>
-                <td colSpan="6" className="text-center py-10 text-slate-400 text-sm">No interview sessions found.</td>
+                <td colSpan="9" className="text-center py-10 text-slate-400 text-sm">No interview sessions found.</td>
               </tr>
             ) : (
               paginatedCandidates.map(c => {
@@ -327,8 +406,39 @@ export function CandidateTable({
                         timeZone: 'Asia/Kolkata'
                       })}
                     </td>
+                    <td className="px-4 py-3.5 text-sm text-slate-600 font-medium whitespace-nowrap">
+                      {getCreatorName(c) || '-'}
+                    </td>
                     <td className="px-4 py-3.5 text-sm">
                       <Badge variant={computedStatus} text={computedStatus === 'expired' ? 'NOT ATTENDED' : computedStatus} />
+                    </td>
+                    <td className="px-4 py-3.5 text-sm text-slate-600">
+                      {formatDateTime(c.started_at) || '-'}
+                    </td>
+                    <td className="px-4 py-3.5 text-sm">
+                      <button
+                        type="button"
+                        data-details-trigger="true"
+                        onMouseEnter={(e) => {
+                          if (!detailsPopover?.pinned) {
+                            openDetailsPopover(c, e.currentTarget, false)
+                          }
+                        }}
+                        onMouseLeave={scheduleClosePopover}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          const sameRow = (detailsPopover?.session?.link_id || detailsPopover?.session?.id) === (c.link_id || c.id)
+                          if (detailsPopover?.pinned && sameRow) {
+                            setDetailsPopover(null)
+                          } else {
+                            openDetailsPopover(c, e.currentTarget, true)
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-medium border border-slate-200/80 dark:border-slate-700 transition-colors cursor-pointer"
+                      >
+                        <Eye size={13} className="text-slate-500 dark:text-slate-400" />
+                        View
+                      </button>
                     </td>
                     <td className="px-4 py-3.5 text-sm">
                       {(() => {
@@ -641,6 +751,104 @@ export function CandidateTable({
             </div>
           </div>
         </div>,
+        document.body
+      )}
+
+      {/* DETAILS POPOVER */}
+      {detailsPopover?.session && createPortal(
+        (() => {
+          const s = detailsPopover.session
+          const createdParts = formatAuditDateParts(s.created_at)
+          const startedParts = formatAuditDateParts(s.started_at)
+          const completedParts = formatAuditDateParts(s.completed_at)
+          const creatorName = getCreatorName(s)
+          const decisionNorm = String(s.decision || '').toLowerCase().trim()
+          const statusNorm = String(s.status || '').toLowerCase().trim()
+          const isApproved =
+            decisionNorm === 'selected' ||
+            decisionNorm === 'hired' ||
+            decisionNorm === 'approved' ||
+            statusNorm === 'qualified'
+          const isRejected = decisionNorm === 'rejected'
+
+          let statusAuditRow
+          let statusActionParts = null
+          let statusDateLabel = ''
+          let statusTimeLabel = ''
+
+          if (isApproved) {
+            const approvedBy =
+              s.approved_by || s.decision_by_name || s.last_action_by_name || '-'
+            statusAuditRow = { label: 'Approved By', value: approvedBy }
+            statusActionParts = formatAuditDateParts(s.approved_at || s.decision_at)
+            statusDateLabel = 'Approved Date'
+            statusTimeLabel = 'Approved Time'
+          } else if (isRejected) {
+            const rejectedBy =
+              s.rejected_by || s.decision_by_name || s.last_action_by_name || '-'
+            statusAuditRow = { label: 'Rejected By', value: rejectedBy }
+            statusActionParts = formatAuditDateParts(s.rejected_at || s.decision_at)
+            statusDateLabel = 'Rejected Date'
+            statusTimeLabel = 'Rejected Time'
+          } else {
+            const explicitPendingActor =
+              decisionNorm === 'pending' || decisionNorm === 'reconsidered'
+                ? (s.decision_by_name || s.last_action_by_name)
+                : ''
+            const pendingBy =
+              s.pending_by ||
+              s.assigned_reviewer_name ||
+              s.assigned_recruiter_name ||
+              explicitPendingActor ||
+              '-'
+            statusAuditRow = { label: 'Pending By', value: pendingBy }
+          }
+
+          const rows = [
+            createdParts && { label: 'Created Date', value: createdParts.date },
+            createdParts && { label: 'Created Time', value: createdParts.time },
+            creatorName && { label: 'Created By', value: creatorName },
+            startedParts && { label: 'Started Date', value: startedParts.date },
+            startedParts && { label: 'Started Time', value: startedParts.time },
+            completedParts && { label: 'Completed Date', value: completedParts.date },
+            completedParts && { label: 'Completed Time', value: completedParts.time },
+            statusAuditRow,
+            statusActionParts && { label: statusDateLabel, value: statusActionParts.date },
+            statusActionParts && { label: statusTimeLabel, value: statusActionParts.time },
+          ].filter(Boolean)
+
+          return (
+            <div
+              data-details-popover="true"
+              onMouseEnter={clearPopoverCloseTimer}
+              onMouseLeave={scheduleClosePopover}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'fixed',
+                top: detailsPopover.top,
+                left: detailsPopover.left,
+                transform: detailsPopover.placeAbove ? 'translateY(-100%)' : 'none',
+                zIndex: 9999,
+              }}
+              className="w-[264px] rounded-xl bg-white dark:bg-slate-800 border border-slate-200/90 dark:border-slate-700 shadow-xl p-3.5 text-xs"
+            >
+              {rows.length === 0 ? (
+                <div className="text-slate-400 text-center py-1">No details available</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {rows.map((item) => (
+                    <div key={item.label} className="flex items-center justify-between gap-3">
+                      <span className="text-slate-500 dark:text-slate-400 font-medium">{item.label}</span>
+                      <span className="text-slate-800 dark:text-slate-100 font-semibold text-right truncate max-w-[140px]">
+                        {item.value}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })(),
         document.body
       )}
     </>

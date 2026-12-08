@@ -1,8 +1,12 @@
-import React, { useState } from 'react';
-import { User, Mail, Phone, Link as LinkIcon, FileText, CheckCircle2, X } from 'lucide-react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { User, Mail, Phone, Link as LinkIcon, CheckCircle2, X, AlertTriangle } from 'lucide-react';
 import axios from 'axios';
 
 import { API_BASE_URL } from "../apiConfig";
+import DuplicateApplicationPrompt, {
+  EMAIL_PATTERN,
+  checkDuplicateApplication,
+} from './DuplicateApplicationPrompt';
 
 export default function JobApplicationModal({ job, onClose }) {
   const [formData, setFormData] = useState({
@@ -15,12 +19,52 @@ export default function JobApplicationModal({ job, onClose }) {
   const [submitting, setSubmitting] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [wasUpdated, setWasUpdated] = useState(false);
   const [error, setError] = useState('');
+  const [duplicateInfo, setDuplicateInfo] = useState(null);
+  const [showDuplicatePrompt, setShowDuplicatePrompt] = useState(false);
+  const checkSeqRef = useRef(0);
+
+  const jobIdToUse = job?.job_id || job?._id;
+
+  const runDuplicateCheck = useCallback(async (emailVal, fileVal) => {
+    const seq = ++checkSeqRef.current;
+    try {
+      const result = await checkDuplicateApplication({
+        apiBaseUrl: API_BASE_URL,
+        jobId: jobIdToUse,
+        email: emailVal,
+        resumeFile: fileVal,
+      });
+      if (seq !== checkSeqRef.current) return null;
+      setDuplicateInfo(result);
+      return result;
+    } catch (err) {
+      console.error('Error checking duplicate application:', err);
+      return null;
+    }
+  }, [jobIdToUse]);
+
+  useEffect(() => {
+    const trimmedEmail = formData.email.trim();
+    if (!EMAIL_PATTERN.test(trimmedEmail) && !resumeFile) {
+      setDuplicateInfo(null);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      runDuplicateCheck(trimmedEmail, resumeFile);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [formData.email, resumeFile, runDuplicateCheck]);
 
   if (!job) return null;
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
+    if (name === 'email') {
+      setDuplicateInfo(null);
+      setShowDuplicatePrompt(false);
+    }
     setFormData(prev => ({ ...prev, [name]: value }));
   };
 
@@ -28,18 +72,22 @@ export default function JobApplicationModal({ job, onClose }) {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
       setResumeFile(file);
-      
+      setDuplicateInfo(null);
+      setShowDuplicatePrompt(false);
+
       // Trigger Parsing
       setIsParsing(true);
       setError('');
+      let effectiveEmail = formData.email;
       try {
         const payload = new FormData();
         payload.append('resume', file);
         const res = await axios.post(`${API_BASE_URL}/api/public/jobs/parse-resume`, payload, {
           headers: { 'Content-Type': 'multipart/form-data' }
         });
-        
+
         if (res.data?.status === 'success' && res.data?.data) {
+          effectiveEmail = res.data.data.email || effectiveEmail;
           setFormData(prev => ({
             ...prev,
             name: res.data.data.name || prev.name,
@@ -54,40 +102,52 @@ export default function JobApplicationModal({ job, onClose }) {
       } finally {
         setIsParsing(false);
       }
+
+      await runDuplicateCheck(effectiveEmail, file);
     }
   };
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const submitApplication = async (confirmOverwrite = false) => {
     setSubmitting(true);
     setError('');
 
     try {
-      // Always use the MongoDB job_id field; never fall back to a local numeric id
-      const jobIdToUse = job.job_id;
-      if (!jobIdToUse) {
+      const targetJobId = job.job_id;
+      if (!targetJobId) {
         setError('This job has no valid ID. Please re-open the job from the Jobs page.');
         setSubmitting(false);
         return;
       }
 
-        const data = new FormData();
-        data.append('name', formData.name);
-        data.append('email', formData.email);
-        data.append('phone', formData.phone || '');
-        data.append('linkedin_url', formData.linkedin_url || '');
-        data.append('resume_url', '');
-        data.append('cover_letter', '');
-        
-        if (resumeFile) {
-          data.append('resume_file', resumeFile);
-        }
+      const data = new FormData();
+      data.append('name', formData.name);
+      data.append('email', formData.email);
+      data.append('phone', formData.phone || '');
+      data.append('linkedin_url', formData.linkedin_url || '');
+      data.append('resume_url', '');
+      data.append('cover_letter', '');
+      if (confirmOverwrite) {
+        data.append('overwrite', 'true');
+      }
 
-        await axios.post(
-          `${API_BASE_URL}/api/public/jobs/${jobIdToUse}/apply`,
-          data,
-          { headers: { 'Content-Type': 'multipart/form-data' } }
-        );
+      if (resumeFile) {
+        data.append('resume_file', resumeFile);
+      }
+
+      const res = await axios.post(
+        `${API_BASE_URL}/api/public/jobs/${targetJobId}/apply`,
+        data,
+        { headers: { 'Content-Type': 'multipart/form-data' } }
+      );
+
+      if (res.data?.status === 'duplicate' || res.data?.requires_confirmation) {
+        setDuplicateInfo(res.data);
+        setShowDuplicatePrompt(true);
+        return;
+      }
+
+      setShowDuplicatePrompt(false);
+      setWasUpdated(Boolean(res.data?.updated));
       setSubmitted(true);
     } catch (err) {
       console.error("Application error:", err);
@@ -95,6 +155,15 @@ export default function JobApplicationModal({ job, onClose }) {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (duplicateInfo?.exists) {
+      setShowDuplicatePrompt(true);
+      return;
+    }
+    await submitApplication(false);
   };
 
   return (
@@ -123,9 +192,11 @@ export default function JobApplicationModal({ job, onClose }) {
               <div className="w-20 h-20 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mb-6">
                 <CheckCircle2 size={40} />
               </div>
-              <h3 className="text-2xl font-black text-slate-800 mb-2">Application Submitted!</h3>
+              <h3 className="text-2xl font-black text-slate-800 mb-2">
+                {wasUpdated ? 'Application Updated!' : 'Application Submitted!'}
+              </h3>
               <p className="text-slate-500 max-w-sm mb-8">
-                Thank you for applying to the <span className="font-bold">{job.title}</span> position. We will review your profile shortly.
+                Thank you for {wasUpdated ? 'updating your application for' : 'applying to'} the <span className="font-bold">{job.title}</span> position. We will review your profile shortly.
               </p>
               <button
                 onClick={onClose}
@@ -146,6 +217,13 @@ export default function JobApplicationModal({ job, onClose }) {
                 <div className="p-4 bg-indigo-50 border border-indigo-100 text-indigo-700 rounded-xl text-sm font-semibold flex items-center gap-3">
                   <div className="w-5 h-5 border-2 border-indigo-200 border-t-indigo-600 rounded-full animate-spin shrink-0"></div>
                   Extracting details from your resume...
+                </div>
+              )}
+
+              {duplicateInfo?.exists && !showDuplicatePrompt && (
+                <div className="p-3.5 bg-indigo-50/80 border border-indigo-200 text-indigo-900 rounded-xl text-xs sm:text-sm font-medium flex items-center gap-2.5">
+                  <AlertTriangle size={17} className="text-[#4F46E5] shrink-0" />
+                  <span>Candidate already exists</span>
                 </div>
               )}
 
@@ -235,6 +313,14 @@ export default function JobApplicationModal({ job, onClose }) {
           )}
         </div>
       </div>
+
+      <DuplicateApplicationPrompt
+        isOpen={showDuplicatePrompt}
+        existingApplication={duplicateInfo?.existing_application}
+        submitting={submitting}
+        onCancel={() => setShowDuplicatePrompt(false)}
+        onProceed={() => submitApplication(true)}
+      />
     </div>
   );
 }
