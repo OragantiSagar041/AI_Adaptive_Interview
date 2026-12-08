@@ -3052,6 +3052,93 @@ def log_proctoring_violation(
         return {"status": "error", "message": str(e)}
 
 
+def _build_decision_audit_fields(
+    decision_value: Optional[str],
+    admin_name: str,
+    admin_id: Optional[str],
+    admin_role: str,
+    now_iso: str,
+    rejection_reason_val: Optional[str] = None,
+    talent_pool_status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build consistent status and reviewer audit fields across decision collections."""
+    dec_norm = str(decision_value or "").strip().lower()
+    fields: Dict[str, Any] = {
+        "decision": decision_value,
+        "decision_by_name": admin_name,
+        "decision_by_role": admin_role,
+        "decision_by_id": admin_id,
+        "decision_at": now_iso,
+        "last_action_by_name": admin_name,
+        "last_action_by_role": admin_role,
+        "last_action_by_id": admin_id,
+        "last_action_status": decision_value,
+        "last_action_at": now_iso,
+    }
+    if talent_pool_status is not None:
+        fields["talent_pool_status"] = talent_pool_status
+
+    if dec_norm in ("selected", "hired", "approved"):
+        fields.update({
+            "approved_by": admin_name,
+            "approved_by_id": admin_id,
+            "approved_by_role": admin_role,
+            "approved_at": now_iso,
+            "rejection_reason": None,
+            "rejected_by": None,
+            "rejected_by_id": None,
+            "rejected_by_role": None,
+            "rejected_at": None,
+            "pending_by": None,
+            "pending_by_id": None,
+            "pending_by_role": None,
+            "pending_at": None,
+        })
+    elif dec_norm == "rejected":
+        fields.update({
+            "rejection_reason": rejection_reason_val,
+            "rejected_by": admin_name,
+            "rejected_by_id": admin_id,
+            "rejected_by_role": admin_role,
+            "rejected_at": now_iso,
+            "approved_by": None,
+            "approved_by_id": None,
+            "approved_by_role": None,
+            "approved_at": None,
+            "pending_by": None,
+            "pending_by_id": None,
+            "pending_by_role": None,
+            "pending_at": None,
+        })
+    elif dec_norm in ("pending", "reconsidered", ""):
+        fields.update({
+            "pending_by": admin_name,
+            "pending_by_id": admin_id,
+            "pending_by_role": admin_role,
+            "pending_at": now_iso,
+            "rejection_reason": None,
+            "rejected_by": None,
+            "rejected_by_id": None,
+            "rejected_by_role": None,
+            "rejected_at": None,
+            "approved_by": None,
+            "approved_by_id": None,
+            "approved_by_role": None,
+            "approved_at": None,
+        })
+    return fields
+
+
+def _invalidate_dashboard_caches_for_company(company_id: Optional[str]) -> None:
+    try:
+        from app.routes.ws_dashboard import invalidate_company_dash_caches_sync
+        from app.routes.admin_dashboard import invalidate_company_stats_cache_sync
+        invalidate_company_dash_caches_sync(company_id)
+        invalidate_company_stats_cache_sync(company_id)
+    except Exception:
+        pass
+
+
 @router.post("/admin/update-decision")
 @router.post("/admin/update_decision")
 def update_decision(data: DecisionRequest, current_admin: dict = Depends(require_role("admin", "super_admin"))):
@@ -3061,6 +3148,17 @@ def update_decision(data: DecisionRequest, current_admin: dict = Depends(require
         admin_role = current_admin.get("role") or "admin"
         admin_id = current_admin.get("admin_id")
         now_iso = datetime.now(timezone.utc).isoformat()
+        user_reason = (data.rejection_reason or "").strip()
+        rejection_reason_val = user_reason if user_reason else None
+        audit_fields = _build_decision_audit_fields(
+            data.decision,
+            admin_name,
+            admin_id,
+            admin_role,
+            now_iso,
+            rejection_reason_val=rejection_reason_val,
+            talent_pool_status=data.talent_pool_status,
+        )
         
         if data.link_id.startswith("ai_call_"):
             raw_id = data.link_id.replace("ai_call_", "")
@@ -3100,62 +3198,18 @@ def update_decision(data: DecisionRequest, current_admin: dict = Depends(require
                         app = job_applications_collection.find_one({"application_id": linked_app_id})
 
             # Update job_applications_collection if app exists
-            user_reason = (data.rejection_reason or "").strip()
-            rejection_reason_val = user_reason if user_reason else None
-
             if app:
-                app_update = {
-                    "decision": data.decision,
-                    "last_action_by_name": admin_name,
-                    "last_action_by_role": admin_role,
-                    "last_action_by_id": admin_id,
-                    "last_action_status": data.decision,
-                    "last_action_at": now_iso,
-                    "decision_by_name": admin_name,
-                    "decision_by_role": admin_role,
-                    "decision_by_id": admin_id,
-                    "decision_at": now_iso
-                }
-                if data.talent_pool_status is not None:
-                    app_update["talent_pool_status"] = data.talent_pool_status
-                if data.decision == "rejected":
-                    app_update["rejection_reason"] = rejection_reason_val
-                    app_update["rejected_by"] = admin_name
-                    app_update["rejected_by_id"] = admin_id
-                    app_update["rejected_at"] = now_iso
-                elif data.decision in ["pending", "reconsidered", None]:
-                    app_update["rejection_reason"] = None
-                    app_update["rejected_by"] = None
-                    app_update["rejected_by_id"] = None
-                    app_update["rejected_at"] = None
-
                 job_applications_collection.update_one(
                     {"_id": app["_id"]},
-                    {"$set": app_update}
+                    {"$set": dict(audit_fields)}
                 )
 
             # Always update or upsert omni_call_logs_collection
             company_id = current_admin.get("company_id")
             omni_update = {
                 "call_id": omni_call_id,
-                "decision": data.decision,
-                "last_action_status": data.decision,
-                "decision_by_name": admin_name,
-                "decision_by_role": admin_role,
-                "decision_at": now_iso
+                **audit_fields,
             }
-            if data.talent_pool_status is not None:
-                omni_update["talent_pool_status"] = data.talent_pool_status
-            if data.decision == "rejected":
-                omni_update["rejection_reason"] = rejection_reason_val
-                omni_update["rejected_by"] = admin_name
-                omni_update["rejected_by_id"] = admin_id
-                omni_update["rejected_at"] = now_iso
-            elif data.decision in ["pending", "reconsidered", None]:
-                omni_update["rejection_reason"] = None
-                omni_update["rejected_by"] = None
-                omni_update["rejected_by_id"] = None
-                omni_update["rejected_at"] = None
             if log and log.get("candidate_name"):
                 omni_update["candidate_name"] = log.get("candidate_name")
             if log and log.get("user_name"):
@@ -3175,29 +3229,12 @@ def update_decision(data: DecisionRequest, current_admin: dict = Depends(require
 
             # Update interview_sessions_collection if present
             if session:
-                sess_update = {
-                    "decision": data.decision,
-                    "decision_by_name": admin_name,
-                    "decision_by_role": admin_role,
-                    "decision_by_id": admin_id,
-                    "decision_at": now_iso
-                }
-                if data.talent_pool_status is not None:
-                    sess_update["talent_pool_status"] = data.talent_pool_status
-                if data.decision == "rejected":
-                    sess_update["rejection_reason"] = rejection_reason_val
-                    sess_update["rejected_by"] = admin_name
-                    sess_update["rejected_by_id"] = admin_id
-                    sess_update["rejected_at"] = now_iso
-                elif data.decision in ["pending", "reconsidered", None]:
-                    sess_update["rejection_reason"] = None
-                    sess_update["rejected_by"] = None
-                    sess_update["rejected_by_id"] = None
-                    sess_update["rejected_at"] = None
                 interview_sessions_collection.update_one(
                     {"_id": session["_id"]},
-                    {"$set": sess_update}
+                    {"$set": dict(audit_fields)}
                 )
+
+            _invalidate_dashboard_caches_for_company(company_id)
 
             name = (app.get("name") if app else None) or (log.get("candidate_name") if log else None) or (session.get("candidate_name") if session else None) or "Candidate"
             email = (app.get("email") if app else None) or (log.get("email") if log else None) or (session.get("candidate_email") if session else None)
@@ -3213,7 +3250,7 @@ def update_decision(data: DecisionRequest, current_admin: dict = Depends(require
             else:
                 email_reason = "No email required" if data.decision not in ["selected", "rejected"] else "No candidate email found"
 
-            return {"status": "success", "decision": data.decision, "email_sent": email_sent, "email_reason": email_reason}
+            return {"status": "success", "email_sent": email_sent, "email_reason": email_reason, **audit_fields}
 
         # 1. Fetch candidate details for email
         row = interview_sessions_collection.find_one({"link_id": data.link_id})
@@ -3227,45 +3264,16 @@ def update_decision(data: DecisionRequest, current_admin: dict = Depends(require
         email = row.get("candidate_email")
         jd = row.get("job_description")
         print(f" Candidate: {name}, Email: {email}")
-        
-        admin_name = current_admin.get("name") or current_admin.get("username") or "Admin"
-        admin_role = current_admin.get("role") or "admin"
-        admin_id = current_admin.get("admin_id")
-        now_iso = datetime.now(timezone.utc).isoformat()
-        
-        user_reason = (data.rejection_reason or "").strip()
-        rejection_reason_val = user_reason if user_reason else None
 
         # 2. Update DB
-        session_update = {
-            "decision": data.decision,
-            "decision_by_name": admin_name,
-            "decision_by_role": admin_role,
-            "decision_by_id": admin_id,
-            "decision_at": now_iso
-        }
-        if data.talent_pool_status is not None:
-            session_update["talent_pool_status"] = data.talent_pool_status
-        if data.decision == "rejected":
-            session_update["rejection_reason"] = rejection_reason_val
-            session_update["rejected_by"] = admin_name
-            session_update["rejected_by_id"] = admin_id
-            session_update["rejected_by_role"] = admin_role
-            session_update["rejected_at"] = now_iso
-        elif data.decision in ["pending", "reconsidered", None]:
-            session_update["rejection_reason"] = None
-            session_update["rejected_by"] = None
-            session_update["rejected_by_id"] = None
-            session_update["rejected_by_role"] = None
-            session_update["rejected_at"] = None
-
         interview_sessions_collection.update_one(
             {"link_id": data.link_id},
-            {"$set": session_update}
+            {"$set": dict(audit_fields)}
         )
         print(f" DB Updated for {data.link_id}")
         from app.routes.interview import sync_session_to_application
         sync_session_to_application(data.link_id)
+        _invalidate_dashboard_caches_for_company(row.get("company_id") or current_admin.get("company_id"))
         
         # 3. Send Email (only for selected or rejected)
         load_dotenv(override=False)
@@ -3279,7 +3287,7 @@ def update_decision(data: DecisionRequest, current_admin: dict = Depends(require
         else:
             email_reason = "No email required" if data.decision not in ["selected", "rejected"] else "No email found for candidate, skipping notification."
         
-        return {"status": "success", "decision": data.decision, "email_sent": email_sent, "email_reason": email_reason}
+        return {"status": "success", "email_sent": email_sent, "email_reason": email_reason, **audit_fields}
     except Exception as e:
         print(f" Decision update error: {e}")
         raise HTTPException(status_code=500, detail=str(e))

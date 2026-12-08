@@ -473,6 +473,25 @@ const candidatesSlice = createSlice({
         state.status = 'failed'
         state.error = action.payload
       })
+      .addCase('interview/updateDecision/fulfilled', (state, action) => {
+        const payload = action.payload || {}
+        const targetId = payload.linkId
+        if (!targetId) return
+        const { linkId: _ignored, ...auditUpdates } = payload
+        let mutated = false
+        state.candidates = (state.candidates || []).map((candidate) => {
+          const matches =
+            candidate.link_id === targetId ||
+            candidate.id === targetId ||
+            candidate._id === targetId
+          if (!matches) return candidate
+          mutated = true
+          return { ...candidate, ...auditUpdates }
+        })
+        if (mutated) {
+          recomputeFilteredCandidates(state)
+        }
+      })
   }
 })
 

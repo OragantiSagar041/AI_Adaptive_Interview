@@ -5,7 +5,7 @@ import {
   Wallet, Users, LayoutGrid, LayoutList, ArrowRight, ChevronRight, Zap,
   Building2, BookOpen, CheckCircle2, Mail, Phone, ExternalLink, RefreshCw,
   ChevronDown, Copy, Calendar, Eye, Download, FileCheck, Check, Sparkles,
-  User, UserCheck, History, ShieldCheck, Share2, Award, GitCompare
+  User, UserCheck, History, ShieldCheck, Share2, Award, GitCompare, Power
 } from 'lucide-react';
 import Card from '../../components/Card';
 import Button from '../../components/Button';
@@ -35,6 +35,46 @@ const GRADIENT_ACCENTS = [
   'from-violet-500 via-purple-500 to-violet-600',
   'from-sky-500 via-blue-500 to-sky-600',
 ];
+
+const isJobActive = (job) => (
+  job?.is_active !== false &&
+  job?.is_deactivated !== true &&
+  String(job?.status || '').toLowerCase() !== 'inactive'
+);
+
+const JobStatusSwitch = ({ job, updating, onToggle, compact = false, showActionVerb = false }) => {
+  const active = isJobActive(job);
+  const label = showActionVerb
+    ? (active ? 'Active · Deactivate' : 'Inactive · Activate')
+    : (active ? 'Active' : 'Inactive');
+
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={active}
+      disabled={updating}
+      onClick={(e) => onToggle(job, e)}
+      title={active ? 'Click to deactivate job opening' : 'Click to activate job opening'}
+      className={`inline-flex items-center gap-1.5 rounded-full font-bold border transition-all cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+        compact ? 'px-2.5 py-1 text-[0.68rem]' : 'px-3 py-1.5 text-xs'
+      } ${
+        active
+          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
+          : 'bg-slate-100 dark:bg-slate-900/70 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800'
+      }`}
+    >
+      {updating ? (
+        <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin shrink-0" />
+      ) : (
+        <span className={`relative inline-flex items-center w-6 h-3.5 rounded-full transition-colors shrink-0 ${active ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-600'}`}>
+          <span className={`inline-block w-2.5 h-2.5 rounded-full bg-white shadow-xs transition-transform ${active ? 'translate-x-3' : 'translate-x-0.5'}`} />
+        </span>
+      )}
+      <span>{label}</span>
+    </button>
+  );
+};
 
 const formatPhoneNumber = (phone) => {
   if (!phone) return '';
@@ -486,19 +526,30 @@ export default function SuperAdminJobsPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalJobs, setTotalJobs] = useState(0);
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'active' | 'inactive'
+  const [jobCounts, setJobCounts] = useState({ all: 0, active: 0, inactive: 0 });
+  const [statusUpdatingJobId, setStatusUpdatingJobId] = useState(null);
   const limit = 20;
 
   // ── Shared fetch helper — used on mount, after create, and after delete ────
-  const fetchJobs = useCallback(async (page = currentPage) => {
+  const fetchJobs = useCallback(async (page = currentPage, statusOverride = statusFilter) => {
     setJobsLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/jobs?page=${page}&limit=${limit}`, {
+      const statusParam = statusOverride && statusOverride !== 'all' ? `&status=${statusOverride}` : '';
+      const res = await fetch(`${API_BASE_URL}/api/jobs?page=${page}&limit=${limit}${statusParam}`, {
         headers: { ...authHeaders }
       });
       if (res.ok) {
         const data = await res.json();
         const rawJobs = Array.isArray(data) ? data : (data.jobs || data.data || []);
         setJobs(rawJobs);
+        if (data.counts) {
+          setJobCounts({
+            all: data.counts.all ?? rawJobs.length,
+            active: data.counts.active ?? 0,
+            inactive: data.counts.inactive ?? 0,
+          });
+        }
         if (data.pagination) {
           setTotalPages(data.pagination.total_pages || 1);
           setTotalJobs(data.pagination.total_jobs ?? rawJobs.length);
@@ -516,7 +567,7 @@ export default function SuperAdminJobsPage() {
     }
     // authHeaders is stable (memoized), currentPage is not needed here because
     // the caller always passes the page explicitly — keep deps minimal.
-  }, [authHeaders]);
+  }, [authHeaders, statusFilter]);
 
   // ── Fetch jobs from backend on mount / page change ────────────────────────
   // Only re-run when currentPage changes; fetchJobs is stable unless the token changes.
@@ -628,8 +679,11 @@ export default function SuperAdminJobsPage() {
         });
         if (res.ok) {
           // Refetch page 1 so total count and ordering are accurate
+          if (statusFilter === 'inactive') {
+            setStatusFilter('all');
+          }
           setCurrentPage(1);
-          await fetchJobs(1);
+          await fetchJobs(1, statusFilter === 'inactive' ? 'all' : statusFilter);
         } else {
           console.error('Failed to create job:', await res.text());
         }
@@ -710,22 +764,130 @@ export default function SuperAdminJobsPage() {
     });
   };
 
+  const handleStatusFilterChange = (nextStatus) => {
+    if (nextStatus === statusFilter) return;
+    setCurrentPage(1);
+    setStatusFilter(nextStatus);
+  };
+
+  const handleToggleJobStatus = async (job, e) => {
+    if (e) e.stopPropagation();
+    const jobId = job.job_id || job._id;
+    if (!jobId) return;
+
+    const currentlyActive = isJobActive(job);
+    const nextIsActive = !currentlyActive;
+
+    const result = await Swal.fire({
+      title: nextIsActive ? 'Activate Job Opening?' : 'Deactivate Job Opening?',
+      text: nextIsActive
+        ? `"${job.title}" will be marked Active and listed on your public job portal to accept applications.`
+        : `"${job.title}" will be marked Inactive, hidden from your public job portal, and will stop accepting new applications.`,
+      icon: nextIsActive ? 'question' : 'warning',
+      showCancelButton: true,
+      confirmButtonColor: nextIsActive ? '#10b981' : '#f59e0b',
+      cancelButtonColor: '#64748b',
+      confirmButtonText: nextIsActive ? 'Yes, Activate' : 'Yes, Deactivate',
+      cancelButtonText: 'Cancel',
+      customClass: {
+        popup: 'rounded-3xl shadow-2xl',
+        confirmButton: 'rounded-xl px-5 py-2.5 font-bold',
+        cancelButton: 'rounded-xl px-5 py-2.5 font-bold'
+      }
+    });
+
+    if (!result.isConfirmed) return;
+
+    setStatusUpdatingJobId(jobId);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/jobs/${jobId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ is_active: nextIsActive }),
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || 'Failed to update job status');
+      }
+
+      const data = await res.json();
+      const updatedActive = Boolean(data.is_active);
+      const updatedStatusLabel = data.job_status || (updatedActive ? 'Active' : 'Inactive');
+
+      setSelectedJobDetails((prev) => {
+        if (!prev || (prev.job_id || prev._id) !== jobId) return prev;
+        return {
+          ...prev,
+          is_active: updatedActive,
+          is_deactivated: !updatedActive,
+          status: updatedStatusLabel,
+        };
+      });
+
+      const removingFromFilteredList =
+        (statusFilter === 'active' && !updatedActive) ||
+        (statusFilter === 'inactive' && updatedActive);
+      const targetPage = removingFromFilteredList && jobs.length === 1 && currentPage > 1
+        ? currentPage - 1
+        : currentPage;
+      if (targetPage !== currentPage) {
+        setCurrentPage(targetPage);
+      }
+      await fetchJobs(targetPage, statusFilter);
+
+      Swal.fire({
+        title: updatedActive ? 'Job Activated' : 'Job Deactivated',
+        text: `"${job.title}" is now ${updatedStatusLabel}.`,
+        icon: 'success',
+        toast: true,
+        position: 'top-end',
+        showConfirmButton: false,
+        timer: 2200,
+      });
+    } catch (err) {
+      console.error('Error toggling job status:', err);
+      Swal.fire({
+        title: 'Status Update Failed',
+        text: err.message || 'Could not update the job status. Please try again.',
+        icon: 'error',
+      });
+    } finally {
+      setStatusUpdatingJobId(null);
+    }
+  };
+
   const handleCopyJobLink = (job, e) => {
     if (e) e.stopPropagation();
     const link = `${window.location.origin}/apply/${job.job_id || job._id}`;
     navigator.clipboard.writeText(link);
+    const active = isJobActive(job);
     Swal.fire({
       title: 'Link Copied!',
-      text: 'Public job application link copied to clipboard.',
-      icon: 'success',
+      text: active
+        ? 'Public job application link copied to clipboard.'
+        : 'Link copied! Note: This job is currently Inactive and will not accept applications until activated.',
+      icon: active ? 'success' : 'info',
       toast: true,
       position: 'top-end',
       showConfirmButton: false,
-      timer: 2000,
+      timer: active ? 2000 : 3200,
     });
   };
 
   const handleApplyJob = (job) => {
+    if (!isJobActive(job)) {
+      Swal.fire({
+        title: 'Job is Inactive',
+        text: `"${job.title}" is currently deactivated. Activate it first to accept applications.`,
+        icon: 'info',
+        toast: true,
+        position: 'top-end',
+        showConfirmButton: false,
+        timer: 2600,
+      });
+      return;
+    }
     setSelectedJobDetails(job);
   };
 
@@ -745,7 +907,7 @@ export default function SuperAdminJobsPage() {
                 Jobs Management
               </h1>
               <p className="text-muted-foreground mt-0.5 text-sm font-semibold">
-                {totalJobs} active posting{totalJobs !== 1 ? 's' : ''} · Create and manage job openings
+                {jobCounts.all || totalJobs} total posting{(jobCounts.all || totalJobs) !== 1 ? 's' : ''} · {jobCounts.active} active · {jobCounts.inactive} inactive
               </p>
             </div>
           </div>
@@ -813,6 +975,44 @@ export default function SuperAdminJobsPage() {
             </button>
           </div>
         </div>
+
+        {/* Status Filter Tabs */}
+        <div className="relative z-10 mt-6 pt-5 border-t border-slate-200/80 dark:border-slate-700/70 flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center bg-slate-100 dark:bg-slate-900/80 rounded-2xl p-1 gap-1 border border-slate-200 dark:border-slate-700/80">
+            {[
+              { key: 'all', label: 'All Jobs', count: jobCounts.all, dotClass: 'bg-indigo-500' },
+              { key: 'active', label: 'Active', count: jobCounts.active, dotClass: 'bg-emerald-500' },
+              { key: 'inactive', label: 'Inactive', count: jobCounts.inactive, dotClass: 'bg-slate-400' },
+            ].map((tab) => {
+              const selected = statusFilter === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => handleStatusFilterChange(tab.key)}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                    selected
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white border-indigo-200 dark:border-indigo-500/50 shadow-xs'
+                      : 'bg-transparent text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span className={`w-2 h-2 rounded-full ${tab.dotClass}`} />
+                  <span>{tab.label}</span>
+                  <span className={`px-1.5 py-0.5 rounded-md text-[0.65rem] font-extrabold ${
+                    selected
+                      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                      : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                  }`}>
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Deactivated jobs are hidden from the public Job Portal and do not accept new applications.
+          </p>
+        </div>
       </div>
 
       {/* ── Loading / Empty State ───────────────────────── */}
@@ -825,29 +1025,56 @@ export default function SuperAdminJobsPage() {
           <div className="w-24 h-24 rounded-3xl bg-gradient-to-br from-indigo-100 to-purple-100 flex items-center justify-center mb-6 shadow-inner">
             <Briefcase size={44} className="text-indigo-400" />
           </div>
-          <h3 className="text-xl font-bold text-slate-700 dark:text-slate-200 mb-2">No job postings yet</h3>
+          <h3 className="text-xl font-bold text-slate-700 dark:text-slate-200 mb-2">
+            {statusFilter === 'active'
+              ? 'No active job postings'
+              : statusFilter === 'inactive'
+                ? 'No inactive job postings'
+                : 'No job postings yet'}
+          </h3>
           <p className="text-slate-400 text-sm max-w-sm text-center mb-8 leading-relaxed">
-            You haven't created any job openings. Click the button below to post your first role.
+            {statusFilter === 'all'
+              ? "You haven't created any job openings. Click the button below to post your first role."
+              : statusFilter === 'inactive'
+                ? 'All of your current job openings are active. Deactivate a job from its card or list row whenever you pause hiring.'
+                : 'None of your job openings are currently active. Reactivate an inactive job or create a new posting.'}
           </p>
-          <button
-            onClick={() => { resetForm(); setShowModal(true); }}
-            className="flex items-center gap-2 px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-sm border-none cursor-pointer shadow-lg shadow-indigo-500/25 transition-all hover:-translate-y-0.5"
-          >
-            <Plus size={18} /> Post First Job
-          </button>
+          {statusFilter === 'all' ? (
+            <button
+              onClick={() => { resetForm(); setShowModal(true); }}
+              className="flex items-center gap-2 px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-sm border-none cursor-pointer shadow-lg shadow-indigo-500/25 transition-all hover:-translate-y-0.5"
+            >
+              <Plus size={18} /> Post First Job
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => handleStatusFilterChange('all')}
+              className="flex items-center gap-2 px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-sm border-none cursor-pointer shadow-lg shadow-indigo-500/25 transition-all hover:-translate-y-0.5"
+            >
+              View All Jobs
+            </button>
+          )}
         </div>
       ) : viewMode === 'grid' ? (
 
         /* ── GRID VIEW ──────────────────────────────────── */
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-          {jobs.map((job, idx) => (
+          {jobs.map((job, idx) => {
+            const jobActive = isJobActive(job);
+            const jobKey = job.job_id || job._id;
+            return (
             <div
-              key={job.job_id || job._id}
-              className="group relative bg-white dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-sm hover:shadow-2xl hover:shadow-indigo-100/60 transition-all duration-300 overflow-hidden flex flex-col cursor-pointer"
+              key={jobKey}
+              className={`group relative bg-white dark:bg-slate-800/60 rounded-2xl border shadow-sm hover:shadow-2xl hover:shadow-indigo-100/60 transition-all duration-300 overflow-hidden flex flex-col cursor-pointer ${
+                jobActive
+                  ? 'border-slate-200 dark:border-slate-700/80'
+                  : 'border-slate-300/80 dark:border-slate-700/50 opacity-80'
+              }`}
               onClick={() => setSelectedJobDetails(job)}
             >
               {/* Accent gradient bar */}
-              <div className={`h-1.5 w-full bg-gradient-to-r ${GRADIENT_ACCENTS[idx % GRADIENT_ACCENTS.length]}`} />
+              <div className={`h-1.5 w-full bg-gradient-to-r ${jobActive ? GRADIENT_ACCENTS[idx % GRADIENT_ACCENTS.length] : 'from-slate-400 via-slate-500 to-slate-400'}`} />
 
               <div className="p-5 sm:p-6 flex flex-col gap-4 flex-1">
                 {/* Top row: title + action icons */}
@@ -897,11 +1124,19 @@ export default function SuperAdminJobsPage() {
                   </div>
                 </div>
 
-                {/* Work mode + posted time */}
+                {/* Work mode + status switch + posted time */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[0.68rem] font-bold border ${WORK_MODE_STYLES[job.workMode] || 'bg-slate-50 dark:bg-slate-900/50 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700'}`}>
-                    <Clock size={11} /> {job.workMode}
-                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[0.68rem] font-bold border ${WORK_MODE_STYLES[job.workMode] || 'bg-slate-50 dark:bg-slate-900/50 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700'}`}>
+                      <Clock size={11} /> {job.workMode}
+                    </span>
+                    <JobStatusSwitch
+                      job={job}
+                      compact
+                      updating={statusUpdatingJobId === jobKey}
+                      onToggle={handleToggleJobStatus}
+                    />
+                  </div>
                   <span className="inline-flex items-center gap-1 text-[0.72rem] font-bold text-slate-500 dark:text-slate-400">
                     <Clock size={11} className="text-indigo-500" /> Posted {formatRelativeTime(job.created_at, job._id)}
                   </span>
@@ -958,9 +1193,15 @@ export default function SuperAdminJobsPage() {
                     </button>
                     <button
                       onClick={(e) => { e.stopPropagation(); handleApplyJob(job); }}
-                      className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold text-xs border border-indigo-100 cursor-pointer transition-colors"
+                      disabled={!jobActive}
+                      title={jobActive ? 'Apply / Preview' : 'Job is inactive — activate to accept applications'}
+                      className={`flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl font-semibold text-xs border transition-colors ${
+                        jobActive
+                          ? 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-100 cursor-pointer'
+                          : 'bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700 cursor-not-allowed opacity-75'
+                      }`}
                     >
-                      <Zap size={13} /> Apply <ExternalLink size={11} className="opacity-70" />
+                      <Zap size={13} /> {jobActive ? 'Apply' : 'Closed'} {jobActive && <ExternalLink size={11} className="opacity-70" />}
                     </button>
                   </div>
                   {/* Candidate Comparison Button in the marked area below Details & Apply */}
@@ -969,19 +1210,20 @@ export default function SuperAdminJobsPage() {
                     onClick={(e) => { e.stopPropagation(); handleOpenComparison(job); }}
                     disabled={comparisonLoadingJobId === (job.job_id || job._id)}
                     className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-gradient-to-r from-indigo-50 to-purple-50 dark:from-indigo-950/40 dark:to-purple-950/40 hover:from-indigo-100 hover:to-purple-100 dark:hover:from-indigo-900/60 dark:hover:to-purple-900/60 text-indigo-700 dark:text-indigo-300 font-bold text-xs border border-indigo-200 dark:border-indigo-800 cursor-pointer transition-all hover:scale-[1.01] active:scale-98 shadow-xs"
-                    title="Compare candidates for this job"
+                    title="Open candidate pipeline for this job"
                   >
                     {comparisonLoadingJobId === (job.job_id || job._id) ? (
                       <span className="w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
                     ) : (
                       <GitCompare size={14} className="text-indigo-600 dark:text-indigo-400" />
                     )}
-                    <span>Candidate Comparison</span>
+                    <span>Candidate Pipeline</span>
                   </button>
                 </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       ) : (
 
@@ -997,19 +1239,25 @@ export default function SuperAdminJobsPage() {
                   <th className="p-4 text-[0.75rem] font-extrabold uppercase text-slate-400 tracking-wider">Experience</th>
                   <th className="p-4 text-[0.75rem] font-extrabold uppercase text-slate-400 tracking-wider">Salary</th>
                   <th className="p-4 text-[0.75rem] font-extrabold uppercase text-slate-400 tracking-wider">Skills</th>
+                  <th className="p-4 text-[0.75rem] font-extrabold uppercase text-slate-400 tracking-wider">Status</th>
                   <th className="p-4 text-[0.75rem] font-extrabold uppercase text-slate-400 tracking-wider text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {jobs.map((job, idx) => (
+                {jobs.map((job, idx) => {
+                  const jobActive = isJobActive(job);
+                  const jobKey = job.job_id || job._id;
+                  return (
                   <tr
-                    key={job.job_id || job._id}
-                    className="hover:bg-indigo-50/30 transition-colors group cursor-pointer"
+                    key={jobKey}
+                    className={`hover:bg-indigo-50/30 transition-colors group cursor-pointer ${
+                      jobActive ? '' : 'opacity-75 bg-slate-50/70 dark:bg-slate-900/30'
+                    }`}
                     onClick={() => setSelectedJobDetails(job)}
                   >
                     <td className="p-4">
                       <div className="flex items-center gap-3">
-                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center bg-gradient-to-br ${GRADIENT_ACCENTS[idx % GRADIENT_ACCENTS.length]} text-white shrink-0 shadow-sm`}>
+                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center bg-gradient-to-br ${jobActive ? GRADIENT_ACCENTS[idx % GRADIENT_ACCENTS.length] : 'from-slate-400 via-slate-500 to-slate-400'} text-white shrink-0 shadow-sm`}>
                           <Briefcase size={17} />
                         </div>
                         <div>
@@ -1059,6 +1307,14 @@ export default function SuperAdminJobsPage() {
                         )}
                       </div>
                     </td>
+                    <td className="p-4">
+                      <JobStatusSwitch
+                        job={job}
+                        compact
+                        updating={statusUpdatingJobId === jobKey}
+                        onToggle={handleToggleJobStatus}
+                      />
+                    </td>
                     <td className="p-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">
                         <button
@@ -1071,16 +1327,16 @@ export default function SuperAdminJobsPage() {
                         </button>
                         <button
                           onClick={(e) => { e.stopPropagation(); handleOpenComparison(job); }}
-                          disabled={comparisonLoadingJobId === (job.job_id || job._id)}
+                          disabled={comparisonLoadingJobId === jobKey}
                           className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-600 hover:text-white rounded-xl border border-indigo-200 font-bold text-xs cursor-pointer transition-all shadow-xs"
-                          title="Candidate Comparison"
+                          title="Candidate Pipeline"
                         >
-                          {comparisonLoadingJobId === (job.job_id || job._id) ? (
+                          {comparisonLoadingJobId === jobKey ? (
                             <span className="w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
                           ) : (
                             <GitCompare size={14} />
                           )}
-                          <span>Compare</span>
+                          <span>Pipeline</span>
                         </button>
                         <button
                           onClick={(e) => handleCopyJobLink(job, e)}
@@ -1105,15 +1361,21 @@ export default function SuperAdminJobsPage() {
                         </button>
                         <button
                           onClick={(e) => { e.stopPropagation(); handleApplyJob(job); }}
-                          className="p-2 bg-purple-50 text-purple-600 hover:bg-purple-600 hover:text-white rounded-xl border border-purple-100 cursor-pointer transition-all shadow-xs"
-                          title="Apply / Preview"
+                          disabled={!jobActive}
+                          className={`p-2 rounded-xl border transition-all shadow-xs ${
+                            jobActive
+                              ? 'bg-purple-50 text-purple-600 hover:bg-purple-600 hover:text-white border-purple-100 cursor-pointer'
+                              : 'bg-slate-100 dark:bg-slate-800/70 text-slate-400 border-slate-200 dark:border-slate-700 cursor-not-allowed opacity-70'
+                          }`}
+                          title={jobActive ? 'Apply / Preview' : 'Job is inactive'}
                         >
                           <Zap size={14} />
                         </button>
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1698,6 +1960,12 @@ export default function SuperAdminJobsPage() {
                     <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.65rem] font-bold border ${WORK_MODE_STYLES[selectedJobDetails.workMode] || 'bg-slate-50 dark:bg-slate-900/50 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700'}`}>
                       <Clock size={10} /> {selectedJobDetails.workMode}
                     </span>
+                    <JobStatusSwitch
+                      job={selectedJobDetails}
+                      compact
+                      updating={statusUpdatingJobId === (selectedJobDetails.job_id || selectedJobDetails._id)}
+                      onToggle={handleToggleJobStatus}
+                    />
                     <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800/50/80 px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700">
                       <User size={11} className="text-indigo-500" />
                       Created by <strong className="text-slate-700 dark:text-slate-200">{selectedJobDetails.created_by_name || selectedJobDetails.created_by || 'Admin'}</strong>
@@ -1798,10 +2066,29 @@ export default function SuperAdminJobsPage() {
               </button>
 
               <button
-                onClick={() => setShowApplyModal(true)}
-                className="ml-auto flex items-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-bold text-sm border-none cursor-pointer shadow-lg shadow-indigo-500/30 transition-all hover:-translate-y-0.5 active:translate-y-0"
+                type="button"
+                disabled={statusUpdatingJobId === (selectedJobDetails.job_id || selectedJobDetails._id)}
+                onClick={(e) => handleToggleJobStatus(selectedJobDetails, e)}
+                className={`flex items-center gap-2 px-4 py-3 rounded-xl font-bold text-sm border cursor-pointer transition-colors disabled:opacity-60 ${
+                  isJobActive(selectedJobDetails)
+                    ? 'bg-amber-50 dark:bg-amber-950/70 hover:bg-amber-100 dark:hover:bg-amber-900 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                    : 'bg-emerald-50 dark:bg-emerald-950/70 hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                }`}
               >
-                <Zap size={16} /> Apply for Job <ChevronRight size={15} />
+                <Power size={15} /> {isJobActive(selectedJobDetails) ? 'Deactivate' : 'Activate'}
+              </button>
+
+              <button
+                disabled={!isJobActive(selectedJobDetails)}
+                onClick={() => setShowApplyModal(true)}
+                title={isJobActive(selectedJobDetails) ? 'Apply for this job' : 'Activate this job opening before applying'}
+                className={`ml-auto flex items-center gap-2 px-6 py-3 rounded-xl font-bold text-sm border-none transition-all ${
+                  isJobActive(selectedJobDetails)
+                    ? 'bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white cursor-pointer shadow-lg shadow-indigo-500/30 hover:-translate-y-0.5 active:translate-y-0'
+                    : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed opacity-75'
+                }`}
+              >
+                <Zap size={16} /> {isJobActive(selectedJobDetails) ? 'Apply for Job' : 'Applications Closed'} <ChevronRight size={15} />
               </button>
             </div>
           </div>
@@ -1839,8 +2126,11 @@ export default function SuperAdminJobsPage() {
             isOpen={showAiJobModal}
             onClose={() => setShowAiJobModal(false)}
             onJobPosted={async () => {
+              if (statusFilter === 'inactive') {
+                setStatusFilter('all');
+              }
               setCurrentPage(1);
-              await fetchJobs(1);
+              await fetchJobs(1, statusFilter === 'inactive' ? 'all' : statusFilter);
             }}
             API_BASE_URL={API_BASE_URL}
             authHeaders={authHeaders}

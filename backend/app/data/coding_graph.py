@@ -147,20 +147,47 @@ def _normalize_test_case(case: Dict[str, Any], case_id: int) -> Dict[str, Any]:
     }
 
 
+def _stringify_coding_field(value: Any) -> str:
+    """Convert non-string coding task text/example values into display-safe strings."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
 def _normalize_task(task: Dict[str, Any]) -> Dict[str, Any]:
     fallback = _default_task()
     normalized = dict(fallback)
     normalized.update(task or {})
-    
+
+    for text_key in ("title", "description", "input_format", "output_format"):
+        if normalized.get(text_key) is not None and not isinstance(normalized.get(text_key), str):
+            normalized[text_key] = _stringify_coding_field(normalized.get(text_key))
+
     # Normalize constraints
     constraints = normalized.get("constraints")
-    if not isinstance(constraints, list):
-        normalized["constraints"] = [str(constraints)] if constraints else fallback["constraints"]
-        
-    # Normalize examples
+    if isinstance(constraints, list):
+        normalized["constraints"] = [_stringify_coding_field(c) for c in constraints if c is not None] or fallback["constraints"]
+    else:
+        normalized["constraints"] = [_stringify_coding_field(constraints)] if constraints else fallback["constraints"]
+
+    # Normalize examples so input/output/explanation are always render-safe strings
     examples = normalized.get("examples")
     if not isinstance(examples, list):
         normalized["examples"] = fallback["examples"]
+    else:
+        clean_examples = []
+        for ex in examples:
+            if isinstance(ex, dict):
+                clean_examples.append({
+                    "input": _stringify_coding_field(ex.get("input")),
+                    "output": _stringify_coding_field(ex.get("output")),
+                    "explanation": _stringify_coding_field(ex.get("explanation")),
+                })
+        normalized["examples"] = clean_examples or fallback["examples"]
         
     fn_name = normalized.get("function_name") or (
         _extract_function_name(normalized.get("starter_function_signature", ""))
