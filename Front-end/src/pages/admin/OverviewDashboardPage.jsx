@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-import React, { Suspense, useEffect, useState, useMemo, useCallback } from "react";
-=======
-import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
->>>>>>> 73fe278 (Add job status, duplicate application flow and dashboard improvements)
+import React, { Suspense, useEffect, useState, useMemo, useCallback, useRef } from "react";
 import axios from "axios";
 import { useSelector, useDispatch } from "react-redux";
 import { useNavigate, useOutletContext } from "react-router-dom";
